@@ -1,0 +1,257 @@
+//! The parts that need neither Discord nor the recorder: checking what the user typed,
+//! and turning the audio of each call into one piece, ready to play.
+//!
+//! Nothing here uses another crate, so it can be tested on its own.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// The longest call kept, in seconds of audio. Anything past it is cut.
+pub const MAX_CALL_SECS: usize = 120;
+/// Calls shorter than this (seconds) are squelch bursts, not speech: they aren't played.
+pub const MIN_CALL_SECS: f32 = 0.25;
+
+/// A bot token, cleaned: pasted with "Bot " in front or spaces around it, it still works.
+/// The error never repeats what was typed, since it may be a token.
+pub fn clean_token(raw: &str) -> Result<String, String> {
+    let mut t = raw.trim();
+    if t.len() > 4 && t[..4].eq_ignore_ascii_case("bot ") {
+        t = t[4..].trim();
+    }
+    if t.is_empty() {
+        return Err("add the bot's token (Bot page of the Discord developer portal, Reset Token)".into());
+    }
+    if t.chars().any(char::is_whitespace) || t.len() < 50 || t.matches('.').count() != 2 {
+        return Err("that doesn't look like a bot token: it's about 70 characters in three parts joined by dots, \
+             with no spaces. Use Reset Token on the Bot page and paste the new one"
+            .into());
+    }
+    Ok(t.to_string())
+}
+
+/// A voice channel's ID, from what people paste: the number, `<#number>`, or the channel's link.
+pub fn parse_channel_id(raw: &str) -> Result<u64, String> {
+    let last = raw.trim().trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let digits = last.trim_start_matches("<#").trim_end_matches('>').trim();
+    let fail = || {
+        format!(
+            "'{}' isn't a channel ID. In Discord, turn on Developer Mode (Settings, Advanced), \
+             then press and hold the voice channel and choose Copy Channel ID",
+            raw.trim()
+        )
+    };
+    if digits.len() < 15 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(fail());
+    }
+    digits.parse::<u64>().ok().filter(|&n| n != 0).ok_or_else(fail)
+}
+
+/// A volume in percent (what the settings show) as a gain: 100 is as recorded.
+pub fn gain_from_percent(percent: u32) -> f32 {
+    percent.clamp(10, 400) as f32 / 100.0
+}
+
+/// A call's audio, whole and ready to play.
+#[derive(Debug, PartialEq)]
+pub struct Finished {
+    pub label: String,
+    pub rate: u32,
+    pub samples: Vec<f32>,
+}
+
+impl Finished {
+    pub fn seconds(&self) -> f64 {
+        self.samples.len() as f64 / f64::from(self.rate.max(1))
+    }
+}
+
+struct Buf {
+    label: String,
+    rate: u32,
+    samples: Vec<f32>,
+    last: Instant,
+}
+
+impl Buf {
+    fn finish(self) -> Option<Finished> {
+        if (self.samples.len() as f32) < self.rate as f32 * MIN_CALL_SECS {
+            return None;
+        }
+        Some(Finished { label: self.label, rate: self.rate, samples: self.samples })
+    }
+}
+
+/// Gathers each call's audio chunks until the call ends.
+pub struct Collector {
+    calls: HashMap<u32, Buf>,
+    gain: f32,
+}
+
+impl Collector {
+    pub fn new(gain: f32) -> Self {
+        Collector { calls: HashMap::new(), gain }
+    }
+
+    pub fn start(&mut self, call: u32, label: String, now: Instant) {
+        self.calls.entry(call).or_insert(Buf { label, rate: 8000, samples: Vec::new(), last: now });
+    }
+
+    pub fn audio(&mut self, call: u32, rate: u32, samples: &[i16], now: Instant) {
+        let gain = self.gain;
+        let b = self.calls.entry(call).or_insert_with(|| Buf { label: format!("call {call}"), rate: 8000, samples: Vec::new(), last: now });
+        if b.samples.is_empty() && rate > 0 {
+            b.rate = rate;
+        }
+        b.last = now;
+        let room = (MAX_CALL_SECS * b.rate as usize).saturating_sub(b.samples.len());
+        b.samples.extend(samples.iter().take(room).map(|&s| (f32::from(s) / 32768.0 * gain).clamp(-1.0, 1.0)));
+    }
+
+    /// The call ended: its audio, if there was enough to play.
+    pub fn end(&mut self, call: u32) -> Option<Finished> {
+        self.calls.remove(&call).and_then(Buf::finish)
+    }
+
+    /// Calls that went quiet without an end are released, so they aren't kept forever.
+    pub fn flush_idle(&mut self, now: Instant, idle: Duration) -> Vec<Finished> {
+        let stale: Vec<u32> = self.calls.iter().filter(|(_, b)| now.saturating_duration_since(b.last) > idle).map(|(&id, _)| id).collect();
+        stale.into_iter().filter_map(|id| self.calls.remove(&id)).filter_map(Buf::finish).collect()
+    }
+
+    #[cfg(test)]
+    pub fn open(&self) -> usize {
+        self.calls.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up token, joined here so no whole token appears in the source.
+    fn fake_token() -> String {
+        ["MTIzNDU2Nzg5MDEyMzQ1Njc4", "GabcDE", "abcdefghijklmnopqrstuvwxyz0123456789ABCD"].join(".")
+    }
+
+    #[test]
+    fn token_is_cleaned() {
+        let t = fake_token();
+        assert_eq!(clean_token(&t).unwrap(), t);
+        assert_eq!(clean_token(&format!("  Bot {t}\n")).unwrap(), t);
+        assert_eq!(clean_token(&format!("bot {t}")).unwrap(), t);
+    }
+
+    #[test]
+    fn bad_tokens_are_refused_without_repeating_them() {
+        for bad in ["", "   ", "abc", "has space.in.it-and-is-long-enough-to-pass-the-length-check-yes", "nodots-nodots-nodots-nodots-nodots-nodots-nodots"] {
+            let e = clean_token(bad).unwrap_err();
+            if !bad.trim().is_empty() {
+                assert!(!e.contains(bad), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn channel_ids() {
+        assert_eq!(parse_channel_id("1584683831124959365").unwrap(), 1584683831124959365);
+        assert_eq!(parse_channel_id(" 1584683831124959365 ").unwrap(), 1584683831124959365);
+        assert_eq!(parse_channel_id("<#1584683831124959365>").unwrap(), 1584683831124959365);
+        assert_eq!(parse_channel_id("https://discord.com/channels/1579708168320319641/1584683831124959365").unwrap(), 1584683831124959365);
+        assert_eq!(parse_channel_id("https://discord.com/channels/1579708168320319641/1584683831124959365/").unwrap(), 1584683831124959365);
+        for bad in ["", "abc", "12345", "1584683831124959365x", "000000000000000000", "99999999999999999999999"] {
+            assert!(parse_channel_id(bad).is_err(), "{bad}");
+        }
+        assert!(parse_channel_id("fire-dispatch").unwrap_err().contains("Developer Mode"));
+    }
+
+    #[test]
+    fn gain() {
+        assert_eq!(gain_from_percent(100), 1.0);
+        assert_eq!(gain_from_percent(150), 1.5);
+        assert_eq!(gain_from_percent(0), 0.1);
+        assert_eq!(gain_from_percent(9999), 4.0);
+    }
+
+    #[test]
+    fn a_call_is_collected_and_ended() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0);
+        c.start(7, "county 4272".into(), t);
+        c.audio(7, 8000, &[16384; 4000], t);
+        c.audio(7, 8000, &[-16384; 4000], t);
+        let f = c.end(7).expect("a second of speech plays");
+        assert_eq!(f.label, "county 4272");
+        assert_eq!(f.rate, 8000);
+        assert_eq!(f.samples.len(), 8000);
+        assert_eq!(f.samples[0], 0.5);
+        assert_eq!(f.samples[7999], -0.5);
+        assert!((f.seconds() - 1.0).abs() < 1e-9);
+        assert_eq!(c.open(), 0);
+        assert!(c.end(7).is_none());
+    }
+
+    #[test]
+    fn a_squelch_burst_is_not_played() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0);
+        c.start(1, "x".into(), t);
+        c.audio(1, 8000, &[100; 800], t);
+        assert!(c.end(1).is_none());
+        assert_eq!(c.open(), 0);
+    }
+
+    #[test]
+    fn audio_without_a_start_still_plays() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0);
+        c.audio(9, 8000, &[1000; 8000], t);
+        assert_eq!(c.end(9).unwrap().label, "call 9");
+    }
+
+    #[test]
+    fn the_sample_rate_comes_from_the_audio() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0);
+        c.start(3, "x".into(), t);
+        c.audio(3, 16000, &[5; 16000], t);
+        let f = c.end(3).unwrap();
+        assert_eq!(f.rate, 16000);
+        assert!((f.seconds() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gain_is_applied_and_clipped() {
+        let t = Instant::now();
+        let mut c = Collector::new(2.0);
+        c.audio(1, 8000, &[8192; 4000], t);
+        c.audio(1, 8000, &[30000; 4000], t);
+        let f = c.end(1).unwrap();
+        assert_eq!(f.samples[0], 0.5);
+        assert_eq!(f.samples[7999], 1.0);
+    }
+
+    #[test]
+    fn a_long_call_is_cut() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0);
+        for _ in 0..(MAX_CALL_SECS + 30) {
+            c.audio(1, 8000, &[1000; 8000], t);
+        }
+        assert_eq!(c.end(1).unwrap().samples.len(), MAX_CALL_SECS * 8000);
+    }
+
+    #[test]
+    fn calls_that_never_end_are_released() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0);
+        c.start(1, "quiet".into(), t);
+        c.audio(1, 8000, &[1000; 8000], t);
+        c.start(2, "recent".into(), t);
+        c.audio(2, 8000, &[1000; 8000], t + Duration::from_secs(14));
+        let out = c.flush_idle(t + Duration::from_secs(16), Duration::from_secs(15));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].label, "quiet");
+        assert_eq!(c.open(), 1);
+        assert!(c.flush_idle(t + Duration::from_secs(16), Duration::from_secs(15)).is_empty());
+    }
+}
