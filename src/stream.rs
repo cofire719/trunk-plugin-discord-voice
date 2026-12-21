@@ -36,7 +36,6 @@ const RECONNECT: Duration = Duration::from_secs(30);
 /// What a stream needs, checked.
 #[derive(Clone)]
 pub struct StreamConfig {
-    pub name: String,
     pub token: String,
     pub channel: u64,
     pub gain: f32,

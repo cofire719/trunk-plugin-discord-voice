@@ -129,16 +129,10 @@ fn plan(c: &Config, systems: &[String]) -> Result<Plan, String> {
         }
         let filter = s.talkgroups.filter_for(&name)?;
         streams.push(Planned {
-            name: name.clone(),
+            name,
             system: s.system.trim().to_string(),
             filter,
-            link: LinkConfig {
-                name,
-                token,
-                channel,
-                gain: logic::gain_from_percent(s.volume),
-                max_wait: Duration::from_secs(u64::from(s.max_wait_s.clamp(1, 300))),
-            },
+            link: LinkConfig { token, channel, gain: logic::gain_from_percent(s.volume), max_wait: Duration::from_secs(u64::from(s.max_wait_s.clamp(1, 300))) },
         });
     }
     if streams.is_empty() {
