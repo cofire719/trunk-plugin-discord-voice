@@ -27,7 +27,7 @@ Needs a recent Trunk Recorder Pro (tested on 0.8.0). In Trunk Recorder Pro, open
     trunk-pro plugin install https://github.com/cofire719/trunk-plugin-discord-voice
 
 Builds for Linux (x86_64 and ARM64, such as a Raspberry Pi with a 64-bit OS), macOS and Windows are on the
-[releases page](https://github.com/cofire719/trunk-plugin-discord-voice/releases). Nothing else needs installing.
+[releases page](https://github.com/cofire719/trunk-plugin-discord-voice/releases). Nothing else needs installing on Linux or macOS. On Windows it needs the Microsoft Visual C++ Redistributable, which most PCs already have.
 
 ## Setting up the bot
 
