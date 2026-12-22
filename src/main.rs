@@ -2,7 +2,7 @@
 //!
 //! Each stream is a Discord bot of the user's own, sitting in one voice channel. Every call that
 //! matches the stream's system and talkgroups is gathered whole, then played into the channel when
-//! it ends, one call at a time, in the order the calls ended.
+//! it ends, one call at a time, in the order the calls ended (calls on priority talkgroups go ahead of the rest).
 
 mod logic;
 mod stream;
@@ -71,6 +71,19 @@ struct StreamConfig {
     /// Calls play one at a time, after they end. One that has waited longer than this for its turn is dropped rather than played late.
     #[schemars(range(min = 1, max = 300))]
     max_wait_s: u32,
+    /// Priority talkgroups
+    ///
+    /// Talkgroup numbers, separated by commas. When calls are waiting for their turn, a call on one of these plays ahead of the
+    /// others. A call that is already playing is never cut off. Empty: no priority.
+    priority_talkgroups: String,
+    /// Only play when someone is listening
+    ///
+    /// On: calls are dropped while nobody else is in the voice channel, so the bot doesn't build up a backlog to play to an empty room.
+    only_when_listening: bool,
+    /// Show the talkgroup in the bot's status
+    ///
+    /// On: while a call plays, the bot's status in Discord says "Playing" and the talkgroup's name.
+    show_playing: bool,
 }
 
 impl Default for StreamConfig {
@@ -84,6 +97,9 @@ impl Default for StreamConfig {
             channel_id: String::new(),
             volume: 100,
             max_wait_s: 30,
+            priority_talkgroups: String::new(),
+            only_when_listening: true,
+            show_playing: true,
         }
     }
 }
@@ -92,6 +108,8 @@ impl Default for StreamConfig {
 struct Route {
     system: String,
     filter: TalkgroupFilter,
+    /// Talkgroups whose calls play ahead of the others.
+    priority: Vec<u32>,
 }
 
 /// A stream, checked and ready to connect.
@@ -99,6 +117,7 @@ struct Planned {
     name: String,
     system: String,
     filter: TalkgroupFilter,
+    priority: Vec<u32>,
     link: LinkConfig,
 }
 
@@ -130,11 +149,20 @@ fn plan(c: &Config, systems: &[String]) -> Result<Plan, String> {
             ));
         }
         let filter = s.talkgroups.filter_for(&name)?;
+        let priority = logic::parse_talkgroups(&s.priority_talkgroups).map_err(|e| format!("{name}: priority talkgroups: {e}."))?;
         streams.push(Planned {
             name,
             system: s.system.trim().to_string(),
             filter,
-            link: LinkConfig { token, channel, gain: logic::gain_from_percent(s.volume), max_wait: Duration::from_secs(u64::from(s.max_wait_s.clamp(1, 300))) },
+            priority,
+            link: LinkConfig {
+                token,
+                channel,
+                gain: logic::gain_from_percent(s.volume),
+                max_wait: Duration::from_secs(u64::from(s.max_wait_s.clamp(1, 300))),
+                skip_empty: s.only_when_listening,
+                show_playing: s.show_playing,
+            },
         });
     }
     if streams.is_empty() {
@@ -355,12 +383,13 @@ impl DiscordVoice {
     }
 
     /// A call starts on these streams.
-    fn begin(&mut self, call: u32, short_name: &str, talkgroup: u32, streams: Vec<usize>) {
-        let label = format!("{short_name} {talkgroup}");
+    fn begin(&mut self, call: u32, short_name: &str, talkgroup: u32, tag: &str, streams: Vec<usize>) {
+        let label = if tag.trim().is_empty() { format!("{short_name} {talkgroup}") } else { tag.trim().to_string() };
         self.board.lock().unwrap().pending.insert(call, Pending { path: None, waiting: streams.clone(), done: Vec::new(), touched: Instant::now() });
         let mut stopped = Vec::new();
         for &s in &streams {
-            if !self.links[s].send(Cmd::Start { call, label: label.clone() }) {
+            let priority = self.routes[s].priority.contains(&talkgroup);
+            if !self.links[s].send(Cmd::Start { call, label: label.clone(), priority }) {
                 stopped.push(s);
             }
         }
@@ -421,7 +450,7 @@ impl Plugin for DiscordVoice {
             let tgs = if p.filter.is_empty() { "every talkgroup".to_string() } else { p.filter.describe() };
             let system = if p.system.is_empty() { "every system" } else { p.system.as_str() };
             host.info(format!("{}: {system}, {tgs} → Discord voice channel {}", p.name, p.link.channel));
-            routes.push(Route { system: p.system, filter: p.filter });
+            routes.push(Route { system: p.system, filter: p.filter, priority: p.priority });
             links.push(Link::start(p.link, reporter(i, &host, &board)));
         }
         Ok(DiscordVoice { host, board, routes, links, calls: HashMap::new(), ended: VecDeque::new() })
@@ -444,7 +473,7 @@ impl Plugin for DiscordVoice {
             }
             b.publish(&self.host);
         }
-        self.begin(call.id, &call.short_name, call.talkgroup, streams);
+        self.begin(call.id, &call.short_name, call.talkgroup, &call.talkgroup_tag, streams);
     }
 
     fn audio(&mut self, chunk: AudioChunk) {
@@ -457,7 +486,7 @@ impl Plugin for DiscordVoice {
             if streams.is_empty() {
                 return;
             }
-            self.begin(chunk.call_id, &chunk.short_name, chunk.talkgroup, streams);
+            self.begin(chunk.call_id, &chunk.short_name, chunk.talkgroup, "", streams);
         }
         let samples = chunk.samples().to_vec();
         for &s in &self.calls[&chunk.call_id] {

@@ -13,6 +13,12 @@ traffic, on a phone or a computer, without listening to a feed or opening anothe
   it a few seconds behind the radio (as long as the call itself), with no breaks in the middle.
 - **One at a time.** If calls come faster than they play, they wait their turn. A call that has
   waited longer than **Max wait** (30 s unless you change it) is dropped rather than played late.
+- **Priority talkgroups.** List the talkgroups that matter most, and their calls play ahead of the rest
+  when calls are waiting. A call that is already playing is never cut off.
+- **Shows what's playing.** While a call plays, the bot's status in Discord says "Playing" and the
+  talkgroup's name (its number, if the recorder has no name for it).
+- **Nobody listening, nothing played.** While no one else is in the voice channel, calls are skipped
+  instead of piling up to play to an empty room. Turn this off to play regardless.
 - **Encrypted calls are never played.**
 - **Light.** Built to use little memory and CPU, so it suits a Raspberry Pi.
 
@@ -21,7 +27,7 @@ played and dropped. The log says when a bot connects, can't join, or drops a cal
 
 On the plugin's card in Trunk Recorder Pro, **Sent** counts the calls that were played, **Failed** the calls that
 were dropped (they waited too long, or the bot wasn't in the channel), and **Skipped** the calls that no stream
-wanted, that were encrypted, or that were too short to play.
+wanted, that were encrypted, that were too short to play, or that came when nobody was in the voice channel.
 
 ## Installing
 
@@ -67,6 +73,9 @@ another) make a second bot and add a second stream.
 | Voice channel ID | The channel to play into. Pasting the channel's link works too |
 | Volume, percent | 100 is as recorded. Raise it if calls are quiet; loud ones are held at the limit, not distorted |
 | Max wait, seconds | A call waiting longer than this for its turn is dropped |
+| Priority talkgroups | Talkgroup numbers with commas between them, such as `4272, 4273`. Their calls play ahead of the others. Empty: none |
+| Only play when someone is listening | On (the default): calls are skipped while nobody else is in the voice channel |
+| Show the talkgroup in the bot's status | On (the default): the bot's status says which talkgroup is playing |
 
 ## If it doesn't work
 

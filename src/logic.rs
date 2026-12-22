@@ -3,7 +3,7 @@
 //!
 //! Nothing here uses another crate, so it can be tested on its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The longest call kept, in seconds of audio. Anything past it is cut.
@@ -57,6 +57,8 @@ pub struct Finished {
     /// The recorder's number for the call.
     pub call: u32,
     pub label: String,
+    /// Plays ahead of calls that aren't priority.
+    pub priority: bool,
     pub rate: u32,
     pub samples: Vec<f32>,
 }
@@ -70,6 +72,7 @@ impl Finished {
 struct Buf {
     id: u32,
     label: String,
+    priority: bool,
     rate: u32,
     samples: Vec<f32>,
     last: Instant,
@@ -80,7 +83,7 @@ impl Buf {
         if (self.samples.len() as f32) < self.rate as f32 * MIN_CALL_SECS {
             return None;
         }
-        Some(Finished { call: self.id, label: self.label, rate: self.rate, samples: self.samples })
+        Some(Finished { call: self.id, label: self.label, priority: self.priority, rate: self.rate, samples: self.samples })
     }
 }
 
@@ -95,13 +98,20 @@ impl Collector {
         Collector { calls: HashMap::new(), gain }
     }
 
-    pub fn start(&mut self, call: u32, label: String, now: Instant) {
-        self.calls.entry(call).or_insert(Buf { id: call, label, rate: 8000, samples: Vec::new(), last: now });
+    pub fn start(&mut self, call: u32, label: String, priority: bool, now: Instant) {
+        self.calls.entry(call).or_insert(Buf { id: call, label, priority, rate: 8000, samples: Vec::new(), last: now });
     }
 
     pub fn audio(&mut self, call: u32, rate: u32, samples: &[i16], now: Instant) {
         let gain = self.gain;
-        let b = self.calls.entry(call).or_insert_with(|| Buf { id: call, label: format!("call {call}"), rate: 8000, samples: Vec::new(), last: now });
+        let b = self.calls.entry(call).or_insert_with(|| Buf {
+            id: call,
+            label: format!("call {call}"),
+            priority: false,
+            rate: 8000,
+            samples: Vec::new(),
+            last: now,
+        });
         if b.samples.is_empty() && rate > 0 {
             b.rate = rate;
         }
@@ -125,6 +135,109 @@ impl Collector {
     #[cfg(test)]
     pub fn open(&self) -> usize {
         self.calls.len()
+    }
+}
+
+/// Talkgroup numbers typed in a setting: separated by commas, spaces or semicolons. Empty is none.
+pub fn parse_talkgroups(raw: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for word in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        match word.parse::<u32>() {
+            Ok(n) if n > 0 => out.push(n),
+            _ => return Err(format!("'{word}' isn't a talkgroup number. Type the numbers with commas between them, such as 4272, 4273")),
+        }
+    }
+    Ok(out)
+}
+
+/// Calls waiting for their turn. A priority call goes ahead of every waiting call that isn't priority,
+/// and behind the priority calls already waiting. A full queue loses its oldest call that isn't priority.
+pub struct PlayQueue<T> {
+    items: VecDeque<(bool, T)>,
+    limit: usize,
+}
+
+impl<T> PlayQueue<T> {
+    pub fn new(limit: usize) -> Self {
+        PlayQueue { items: VecDeque::new(), limit: limit.max(1) }
+    }
+
+    /// Adds a call; if the queue was full, the call that had to go is returned.
+    pub fn push(&mut self, item: T, priority: bool) -> Option<T> {
+        let lost = if self.items.len() >= self.limit {
+            let at = self.items.iter().position(|(p, _)| !p).unwrap_or(0);
+            self.items.remove(at).map(|(_, t)| t)
+        } else {
+            None
+        };
+        if priority {
+            let at = self.items.iter().position(|(p, _)| !p).unwrap_or(self.items.len());
+            self.items.insert(at, (true, item));
+        } else {
+            self.items.push_back((false, item));
+        }
+        lost
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        self.items.pop_front().map(|(_, t)| t)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+/// Who is in the voice channel besides the bot, so calls aren't played to an empty room.
+#[derive(Default)]
+pub struct Listeners {
+    known: bool,
+    others: HashSet<u64>,
+}
+
+impl Listeners {
+    /// The channel's members as Discord first reports them (the bot's own id, `me`, doesn't count).
+    pub fn set(&mut self, members: impl IntoIterator<Item = u64>, me: u64) {
+        self.known = true;
+        self.others = members.into_iter().filter(|&m| m != me).collect();
+    }
+
+    /// Someone joined, moved or left.
+    pub fn moved(&mut self, user: u64, me: u64, in_channel: bool) {
+        if user == me {
+            return;
+        }
+        if in_channel {
+            self.others.insert(user);
+        } else {
+            self.others.remove(&user);
+        }
+    }
+
+    /// True if someone is there, or if it isn't known yet: calls are played rather than lost.
+    pub fn anyone(&self) -> bool {
+        !self.known || !self.others.is_empty()
+    }
+}
+
+/// Lets something happen at most once in a while.
+pub struct Gate {
+    last: Option<Instant>,
+    every: Duration,
+}
+
+impl Gate {
+    pub fn new(every: Duration) -> Self {
+        Gate { last: None, every }
+    }
+
+    pub fn allow(&mut self, now: Instant) -> bool {
+        if self.last.is_some_and(|t| now.saturating_duration_since(t) < self.every) {
+            return false;
+        }
+        self.last = Some(now);
+        true
     }
 }
 
@@ -180,7 +293,7 @@ mod tests {
     fn a_call_is_collected_and_ended() {
         let t = Instant::now();
         let mut c = Collector::new(1.0);
-        c.start(7, "county 4272".into(), t);
+        c.start(7, "county 4272".into(), false, t);
         c.audio(7, 8000, &[16384; 4000], t);
         c.audio(7, 8000, &[-16384; 4000], t);
         let f = c.end(7).expect("a second of speech plays");
@@ -199,7 +312,7 @@ mod tests {
     fn a_squelch_burst_is_not_played() {
         let t = Instant::now();
         let mut c = Collector::new(1.0);
-        c.start(1, "x".into(), t);
+        c.start(1, "x".into(), false, t);
         c.audio(1, 8000, &[100; 800], t);
         assert!(c.end(1).is_none());
         assert_eq!(c.open(), 0);
@@ -217,7 +330,7 @@ mod tests {
     fn the_sample_rate_comes_from_the_audio() {
         let t = Instant::now();
         let mut c = Collector::new(1.0);
-        c.start(3, "x".into(), t);
+        c.start(3, "x".into(), false, t);
         c.audio(3, 16000, &[5; 16000], t);
         let f = c.end(3).unwrap();
         assert_eq!(f.rate, 16000);
@@ -249,9 +362,9 @@ mod tests {
     fn calls_that_never_end_are_released() {
         let t = Instant::now();
         let mut c = Collector::new(1.0);
-        c.start(1, "quiet".into(), t);
+        c.start(1, "quiet".into(), false, t);
         c.audio(1, 8000, &[1000; 8000], t);
-        c.start(2, "recent".into(), t);
+        c.start(2, "recent".into(), false, t);
         c.audio(2, 8000, &[1000; 8000], t + Duration::from_secs(14));
         let out = c.flush_idle(t + Duration::from_secs(16), Duration::from_secs(15));
         assert_eq!(out.len(), 1);
@@ -271,5 +384,99 @@ mod tests {
         assert_eq!(out[0].0, 5);
         assert!(out[0].1.is_none());
         assert_eq!(c.open(), 0);
+    }
+
+    #[test]
+    fn priority_is_carried_to_the_finished_call() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0);
+        c.start(1, "fire".into(), true, t);
+        c.audio(1, 8000, &[1000; 8000], t);
+        c.start(2, "routine".into(), false, t);
+        c.audio(2, 8000, &[1000; 8000], t);
+        assert!(c.end(1).unwrap().priority);
+        assert!(!c.end(2).unwrap().priority);
+    }
+
+    #[test]
+    fn talkgroup_lists() {
+        assert_eq!(parse_talkgroups("").unwrap(), Vec::<u32>::new());
+        assert_eq!(parse_talkgroups("  ").unwrap(), Vec::<u32>::new());
+        assert_eq!(parse_talkgroups("4272, 4273;4327  4328").unwrap(), vec![4272, 4273, 4327, 4328]);
+        assert_eq!(parse_talkgroups("4272,").unwrap(), vec![4272]);
+        for bad in ["fire", "4272, x", "0", "-5", "42.5", "99999999999"] {
+            assert!(parse_talkgroups(bad).is_err(), "{bad}");
+        }
+        assert!(parse_talkgroups("4272 fire").unwrap_err().contains("'fire'"));
+    }
+
+    fn drain(q: &mut PlayQueue<&'static str>) -> Vec<&'static str> {
+        std::iter::from_fn(|| q.pop()).collect()
+    }
+
+    #[test]
+    fn calls_play_in_order() {
+        let mut q = PlayQueue::new(10);
+        for n in ["a", "b", "c"] {
+            assert!(q.push(n, false).is_none());
+        }
+        assert_eq!(drain(&mut q), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_priority_call_goes_ahead_of_the_others_but_not_of_other_priority_calls() {
+        let mut q = PlayQueue::new(10);
+        q.push("routine1", false);
+        q.push("routine2", false);
+        q.push("fire1", true);
+        q.push("routine3", false);
+        q.push("fire2", true);
+        assert_eq!(drain(&mut q), ["fire1", "fire2", "routine1", "routine2", "routine3"]);
+    }
+
+    #[test]
+    fn a_full_queue_loses_its_oldest_call_that_isnt_priority() {
+        let mut q = PlayQueue::new(3);
+        q.push("fire", true);
+        q.push("r1", false);
+        q.push("r2", false);
+        assert_eq!(q.push("r3", false), Some("r1"));
+        assert_eq!(q.len(), 3);
+        assert_eq!(drain(&mut q), ["fire", "r2", "r3"]);
+    }
+
+    #[test]
+    fn a_queue_of_only_priority_calls_loses_its_oldest() {
+        let mut q = PlayQueue::new(2);
+        q.push("f1", true);
+        q.push("f2", true);
+        assert_eq!(q.push("f3", true), Some("f1"));
+        assert_eq!(drain(&mut q), ["f2", "f3"]);
+    }
+
+    #[test]
+    fn listeners_are_counted_without_the_bot() {
+        let mut l = Listeners::default();
+        assert!(l.anyone(), "unknown: play rather than lose calls");
+        l.set([7, 99], 99);
+        assert!(l.anyone());
+        l.moved(7, 99, false);
+        assert!(!l.anyone(), "only the bot is left");
+        l.moved(99, 99, true);
+        assert!(!l.anyone(), "the bot joining doesn't count");
+        l.moved(8, 99, true);
+        assert!(l.anyone());
+        l.set([99], 99);
+        assert!(!l.anyone());
+    }
+
+    #[test]
+    fn the_gate_lets_one_through_per_interval() {
+        let t = Instant::now();
+        let mut g = Gate::new(Duration::from_secs(4));
+        assert!(g.allow(t));
+        assert!(!g.allow(t + Duration::from_secs(3)));
+        assert!(g.allow(t + Duration::from_secs(4)));
+        assert!(!g.allow(t + Duration::from_secs(5)));
     }
 }
