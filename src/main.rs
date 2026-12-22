@@ -125,16 +125,24 @@ struct Plan {
     streams: Vec<Planned>,
     /// Streams switched off.
     off: usize,
+    /// Streams still missing their bot token or voice channel: left out, so the others can run.
+    unfinished: Vec<String>,
 }
 
 /// Checks the settings: what to connect, or what to fix.
 fn plan(c: &Config, systems: &[String]) -> Result<Plan, String> {
     let mut streams: Vec<Planned> = Vec::new();
     let mut off = 0;
+    let mut unfinished: Vec<String> = Vec::new();
     for (i, s) in c.streams.iter().enumerate() {
         let name = if s.name.trim().is_empty() { format!("Stream {}", i + 1) } else { s.name.trim().to_string() };
         if !s.enabled {
             off += 1;
+            continue;
+        }
+        // Added but not finished (no token or no channel yet): left out, rather than stopping the streams that work.
+        if s.bot_token.trim().is_empty() || s.channel_id.trim().is_empty() {
+            unfinished.push(name);
             continue;
         }
         // An empty system is Pro's "Every system".
@@ -166,9 +174,12 @@ fn plan(c: &Config, systems: &[String]) -> Result<Plan, String> {
         });
     }
     if streams.is_empty() {
-        return Err("Add a stream: a bot token and the voice channel to play into.".into());
+        return Err(match unfinished.first() {
+            Some(name) => format!("{name}: add the bot's token and the voice channel to play into."),
+            None => "Add a stream: a bot token and the voice channel to play into.".into(),
+        });
     }
-    Ok(Plan { streams, off })
+    Ok(Plan { streams, off, unfinished })
 }
 
 /// What each stream is doing, shown next to the plugin.
@@ -176,6 +187,8 @@ struct Board {
     streams: Vec<Entry>,
     shown: String,
     off: usize,
+    /// Streams left out for want of a token or channel.
+    unfinished: usize,
     /// Calls on their streams, from their start until they're reported to the recorder.
     pending: HashMap<u32, Pending>,
 }
@@ -256,6 +269,14 @@ impl Board {
         if self.off > 0 {
             let off = if self.off == 1 { "1 stream off".to_string() } else { format!("{} streams off", self.off) };
             text = if text.is_empty() { "All streams are off".to_string() } else { format!("{text}; {off}") };
+        }
+        if self.unfinished > 0 {
+            let n = if self.unfinished == 1 {
+                "1 stream not set up (needs a bot token and a voice channel)".to_string()
+            } else {
+                format!("{} streams not set up (need a bot token and a voice channel)", self.unfinished)
+            };
+            text = if text.is_empty() { n } else { format!("{text}; {n}") };
         }
         if text != self.shown {
             self.shown = text.clone();
@@ -424,7 +445,7 @@ impl Plugin for DiscordVoice {
 
     fn start(host: Host, setup: Setup<Config, NoConfig>) -> Result<Self, String> {
         let systems: Vec<String> = setup.systems.iter().map(|s| s.short_name.clone()).collect();
-        let Plan { streams: planned, off } = plan(&setup.config, &systems)?;
+        let Plan { streams: planned, off, unfinished } = plan(&setup.config, &systems)?;
         let board = Arc::new(Mutex::new(Board {
             streams: planned
                 .iter()
@@ -441,8 +462,12 @@ impl Plugin for DiscordVoice {
                 .collect(),
             shown: String::new(),
             off,
+            unfinished: unfinished.len(),
             pending: HashMap::new(),
         }));
+        for name in &unfinished {
+            host.warn(format!("{name}: left out until it has a bot token and a voice channel ID"));
+        }
         board.lock().unwrap().publish(&host);
         let mut routes = Vec::new();
         let mut links = Vec::new();

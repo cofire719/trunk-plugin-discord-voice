@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1]
+
+- **A stream that isn't finished no longer stops the others.** A stream with a bot token but no voice channel (or the
+  channel but no token), such as one added before its channel exists, is now left out with a note in the log and the
+  status, and the streams that are set up keep playing. Before, it stopped the whole plugin with "isn't a channel ID".
+
 ## [0.2.0]
 
 - **The bot's status says which talkgroup is playing** ("Playing" and the talkgroup's name, or its number if the
