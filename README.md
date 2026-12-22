@@ -19,6 +19,10 @@ traffic, on a phone or a computer, without listening to a feed or opening anothe
 Each stream's card shows whether its bot is in the voice channel and how many calls it has heard,
 played and dropped. The log says when a bot connects, can't join, or drops a call.
 
+On the plugin's card in Trunk Recorder Pro, **Sent** counts the calls that were played, **Failed** the calls that
+were dropped (they waited too long, or the bot wasn't in the channel), and **Skipped** the calls that no stream
+wanted, that were encrypted, or that were too short to play.
+
 ## Installing
 
 Needs a recent Trunk Recorder Pro (tested on 0.8.0). In Trunk Recorder Pro, open **Plugins**, find

@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use trunk_recorder_plugin::filter::Talkgroups;
-use trunk_recorder_plugin::{AudioChunk, CallInfo, Host, Manifest, NoConfig, Plugin, Setup, State, TalkgroupFilter, Topic};
+use trunk_recorder_plugin::{
+    AudioChunk, CallInfo, ConcludedCall, Endpoint, EndpointState, Host, Manifest, Metrics, NoConfig, Outcome, Plugin, Setup, State, TalkgroupFilter, Topic,
+};
 
 use stream::{Cmd, Event, Link, LinkState, StreamConfig as LinkConfig};
 
@@ -146,6 +148,8 @@ struct Board {
     streams: Vec<Entry>,
     shown: String,
     off: usize,
+    /// Calls on their streams, from their start until they're reported to the recorder.
+    pending: HashMap<u32, Pending>,
 }
 
 struct Entry {
@@ -154,6 +158,43 @@ struct Entry {
     heard: u64,
     played: u64,
     dropped: u64,
+    /// When a call last started playing (seconds since 1970), and how long calls wait for their turn, in ms, smoothed.
+    last_ok: Option<f64>,
+    delay_ms: Option<f64>,
+    last_error: Option<(f64, String)>,
+}
+
+/// A call on its streams, from its start until it's reported.
+struct Pending {
+    /// Its recording, once the recorder has concluded it.
+    path: Option<String>,
+    /// Streams that haven't finished with it.
+    waiting: Vec<usize>,
+    /// How it went on each stream that's finished with it: the outcome, and why.
+    done: Vec<(Outcome, String)>,
+    /// When it started, or a stream last finished with it.
+    touched: Instant,
+}
+
+/// A call that never got a recording is forgotten this long after its streams are done with it.
+const UNRECORDED_KEPT: Duration = Duration::from_secs(600);
+
+/// One report for a call, from how it went on each stream: failed if it failed on any, played
+/// if it was played on any other, skipped otherwise.
+fn combine(done: &[(Outcome, String)]) -> (Outcome, String) {
+    let outcome = if done.iter().any(|d| d.0 == Outcome::Failed) {
+        Outcome::Failed
+    } else if done.iter().any(|d| d.0 == Outcome::Ok) {
+        Outcome::Ok
+    } else {
+        Outcome::Skipped
+    };
+    let why: Vec<&str> = done.iter().filter(|d| d.0 == outcome && !d.1.is_empty()).map(|d| d.1.as_str()).collect();
+    (outcome, why.join("; "))
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
 impl Board {
@@ -191,7 +232,67 @@ impl Board {
         if text != self.shown {
             self.shown = text.clone();
             host.status(state, text);
+            host.metrics(&self.metrics());
         }
+    }
+
+    /// What the recorder's plugin card shows besides the status.
+    fn metrics(&self) -> Metrics {
+        let endpoints = self
+            .streams
+            .iter()
+            .map(|e| Endpoint {
+                name: format!("Discord: {}", e.name),
+                state: match e.state {
+                    LinkState::Online => EndpointState::Up,
+                    LinkState::Down(_) | LinkState::Refused(_) => EndpointState::Down,
+                    _ => EndpointState::Unknown,
+                },
+                ..Default::default()
+            })
+            .collect();
+        let delays: Vec<f64> = self.streams.iter().filter_map(|e| e.delay_ms).collect();
+        let last_error = self.streams.iter().filter_map(|e| e.last_error.clone()).max_by(|a, b| a.0.total_cmp(&b.0));
+        let mut m = Metrics {
+            endpoints,
+            latency_ms: (!delays.is_empty()).then(|| delays.iter().sum::<f64>() / delays.len() as f64),
+            last_ok: self.streams.iter().filter_map(|e| e.last_ok).max_by(f64::total_cmp),
+            last_error: last_error.as_ref().map(|x| x.0),
+            last_error_text: last_error.map(|x| x.1).unwrap_or_default(),
+            ..Default::default()
+        };
+        let sum = |f: fn(&Entry) -> u64| self.streams.iter().map(f).sum::<u64>();
+        m.extra.insert("calls heard".into(), sum(|e| e.heard).into());
+        m.extra.insert("calls played".into(), sum(|e| e.played).into());
+        m.extra.insert("calls dropped".into(), sum(|e| e.dropped).into());
+        m
+    }
+
+    /// A stream is done with a call, one way or another.
+    fn finish(&mut self, host: &Host, call: u32, stream: usize, outcome: Outcome, why: String) {
+        if let Some(p) = self.pending.get_mut(&call) {
+            p.waiting.retain(|&s| s != stream);
+            p.done.push((outcome, why));
+            p.touched = Instant::now();
+        }
+        self.settle(host, call);
+    }
+
+    /// Reports a call once its recording is known and every stream is done with it.
+    fn settle(&mut self, host: &Host, call: u32) {
+        let ready = self.pending.get(&call).is_some_and(|p| p.path.is_some() && p.waiting.is_empty());
+        if ready {
+            let p = self.pending.remove(&call).expect("checked");
+            Board::report(host, &p);
+        }
+        // Calls that were never recorded have nothing to report against.
+        self.pending.retain(|_, p| p.path.is_some() || !p.waiting.is_empty() || p.touched.elapsed() < UNRECORDED_KEPT);
+    }
+
+    /// The call's one result for the recorder: it has a recording.
+    fn report(host: &Host, p: &Pending) {
+        let (outcome, why) = combine(&p.done);
+        host.call_result(p.path.as_deref().expect("recorded"), outcome, why, "");
     }
 }
 
@@ -213,11 +314,20 @@ fn reporter(i: usize, host: &Host, board: &Arc<Mutex<Board>>) -> stream::Report 
                 }
             }
             Event::Info(text) => h.info(format!("{}: {text}", e.name)),
-            Event::Played => e.played += 1,
-            Event::Dropped(why) => {
-                e.dropped += 1;
-                h.warn(format!("{}: {why}", e.name));
+            Event::Played { call, waited } => {
+                e.played += 1;
+                e.last_ok = Some(unix_now());
+                let ms = waited.as_secs_f64() * 1000.0;
+                e.delay_ms = Some(e.delay_ms.map_or(ms, |d| d * 0.8 + ms * 0.2));
+                b.finish(&h, call, i, Outcome::Ok, String::new());
             }
+            Event::Dropped { call, why } => {
+                e.dropped += 1;
+                e.last_error = Some((unix_now(), why.clone()));
+                h.warn(format!("{}: {why}", e.name));
+                b.finish(&h, call, i, Outcome::Failed, why);
+            }
+            Event::Skipped { call, why } => b.finish(&h, call, i, Outcome::Skipped, why),
         }
         b.publish(&h);
     })
@@ -247,8 +357,18 @@ impl DiscordVoice {
     /// A call starts on these streams.
     fn begin(&mut self, call: u32, short_name: &str, talkgroup: u32, streams: Vec<usize>) {
         let label = format!("{short_name} {talkgroup}");
+        self.board.lock().unwrap().pending.insert(call, Pending { path: None, waiting: streams.clone(), done: Vec::new(), touched: Instant::now() });
+        let mut stopped = Vec::new();
         for &s in &streams {
-            self.links[s].send(Cmd::Start { call, label: label.clone() });
+            if !self.links[s].send(Cmd::Start { call, label: label.clone() }) {
+                stopped.push(s);
+            }
+        }
+        if !stopped.is_empty() {
+            let mut b = self.board.lock().unwrap();
+            for s in stopped {
+                b.finish(&self.host, call, s, Outcome::Failed, "the stream had stopped".into());
+            }
         }
         self.calls.insert(call, streams);
     }
@@ -266,16 +386,33 @@ impl Plugin for DiscordVoice {
     type SystemConfig = NoConfig;
 
     fn manifest() -> Manifest {
-        Manifest { name: "Discord Voice".into(), subscribe: vec![Topic::CallStart, Topic::Audio, Topic::CallEnd], ..trunk_recorder_plugin::manifest!() }
+        Manifest {
+            name: "Discord Voice".into(),
+            subscribe: vec![Topic::CallStart, Topic::Audio, Topic::CallEnd, Topic::CallConcluded],
+            ..trunk_recorder_plugin::manifest!()
+        }
     }
 
     fn start(host: Host, setup: Setup<Config, NoConfig>) -> Result<Self, String> {
         let systems: Vec<String> = setup.systems.iter().map(|s| s.short_name.clone()).collect();
         let Plan { streams: planned, off } = plan(&setup.config, &systems)?;
         let board = Arc::new(Mutex::new(Board {
-            streams: planned.iter().map(|p| Entry { name: p.name.clone(), state: LinkState::Connecting, heard: 0, played: 0, dropped: 0 }).collect(),
+            streams: planned
+                .iter()
+                .map(|p| Entry {
+                    name: p.name.clone(),
+                    state: LinkState::Connecting,
+                    heard: 0,
+                    played: 0,
+                    dropped: 0,
+                    last_ok: None,
+                    delay_ms: None,
+                    last_error: None,
+                })
+                .collect(),
             shown: String::new(),
             off,
+            pending: HashMap::new(),
         }));
         board.lock().unwrap().publish(&host);
         let mut routes = Vec::new();
@@ -337,6 +474,27 @@ impl Plugin for DiscordVoice {
         }
     }
 
+    /// Every recording gets one result: a call that went to streams once they're all done with it,
+    /// and any other call here, as skipped.
+    fn call_concluded(&mut self, call: ConcludedCall) {
+        let mut b = self.board.lock().unwrap();
+        let streamed = u32::try_from(call.call.call_num).ok().filter(|id| b.pending.get(id).is_some_and(|p| p.path.is_none()));
+        if let Some(id) = streamed {
+            b.pending.get_mut(&id).expect("checked").path = Some(call.path);
+            b.settle(&self.host, id);
+            return;
+        }
+        let c = &call.call;
+        let why = if c.encrypted {
+            "encrypted".to_string()
+        } else if self.streams_for(&c.short_name, c.talkgroup).is_empty() {
+            format!("no stream for {} talkgroup {}", c.short_name, c.talkgroup)
+        } else {
+            "no live audio of it reached the plugin".to_string()
+        };
+        self.host.call_result(&call.path, Outcome::Skipped, why, "");
+    }
+
     fn shutdown(&mut self, grace: Duration) {
         for l in &self.links {
             l.stop();
@@ -344,6 +502,16 @@ impl Plugin for DiscordVoice {
         let end = Instant::now() + grace.saturating_sub(Duration::from_secs(1));
         while Instant::now() < end && !self.links.iter().all(Link::finished) {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        // Recorded calls still waiting for their turn won't be played now.
+        let mut b = self.board.lock().unwrap();
+        let left: Vec<u32> = b.pending.iter().filter(|(_, p)| p.path.is_some()).map(|(&call, _)| call).collect();
+        for call in left {
+            let mut p = b.pending.remove(&call).expect("listed");
+            for _ in std::mem::take(&mut p.waiting) {
+                p.done.push((Outcome::Failed, "the plugin stopped before it was played".into()));
+            }
+            Board::report(&self.host, &p);
         }
     }
 }

@@ -67,8 +67,21 @@ pub enum LinkState {
 pub enum Event {
     State(LinkState),
     Info(String),
-    Played,
-    Dropped(String),
+    /// A call started playing, after waiting this long for its turn.
+    Played {
+        call: u32,
+        waited: Duration,
+    },
+    /// A call that won't be played, and why.
+    Dropped {
+        call: u32,
+        why: String,
+    },
+    /// A call with nothing to play.
+    Skipped {
+        call: u32,
+        why: String,
+    },
 }
 
 pub type Report = Arc<dyn Fn(Event) + Send + Sync>;
@@ -125,14 +138,14 @@ struct Shared {
 }
 
 impl Shared {
-    fn push(&self, f: Finished) {
+    /// Queues a call. If the queue was full, the oldest call had to go: it is returned.
+    fn push(&self, f: Finished) -> Option<Finished> {
         let mut q = self.queue.lock().unwrap();
-        if q.len() >= QUEUE_LIMIT {
-            q.pop_front();
-        }
+        let lost = if q.len() >= QUEUE_LIMIT { q.pop_front().map(|(_, old)| old) } else { None };
         q.push_back((Instant::now(), f));
         drop(q);
         self.wake.notify_one();
+        lost
     }
 
     async fn next(&self) -> (Instant, Finished) {
@@ -145,8 +158,15 @@ impl Shared {
     }
 }
 
+/// Queues a whole call, and reports the one that was pushed out if the queue was full.
+fn enqueue(shared: &Shared, report: &Report, f: Finished) {
+    if let Some(old) = shared.push(f) {
+        report(Event::Dropped { call: old.call, why: format!("{} was dropped: too many calls were waiting", old.label) });
+    }
+}
+
 /// Gathers each call's chunks, and queues the calls that are whole.
-async fn collect(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, gain: f32) {
+async fn collect(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, gain: f32, report: Report) {
     let mut col = Collector::new(gain);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -155,15 +175,17 @@ async fn collect(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, gain
                 None => break,
                 Some(Cmd::Start { call, label }) => col.start(call, label, Instant::now()),
                 Some(Cmd::Audio { call, rate, samples }) => col.audio(call, rate, &samples, Instant::now()),
-                Some(Cmd::End { call }) => {
-                    if let Some(f) = col.end(call) {
-                        shared.push(f);
-                    }
-                }
+                Some(Cmd::End { call }) => match col.end(call) {
+                    Some(f) => enqueue(&shared, &report, f),
+                    None => report(Event::Skipped { call, why: "too short to play".into() }),
+                },
             },
             _ = tick.tick() => {
-                for f in col.flush_idle(Instant::now(), IDLE_CALL) {
-                    shared.push(f);
+                for (call, f) in col.flush_idle(Instant::now(), IDLE_CALL) {
+                    match f {
+                        Some(f) => enqueue(&shared, &report, f),
+                        None => report(Event::Skipped { call, why: "too short to play".into() }),
+                    }
                 }
             }
         }
@@ -173,7 +195,7 @@ async fn collect(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, gain
 /// Keeps the bot connected until told to stop.
 async fn run(cfg: StreamConfig, rx: mpsc::UnboundedReceiver<Cmd>, report: Report, mut stop: watch::Receiver<bool>) {
     let shared = Arc::new(Shared::default());
-    let collector = tokio::spawn(collect(rx, shared.clone(), cfg.gain));
+    let collector = tokio::spawn(collect(rx, shared.clone(), cfg.gain, report.clone()));
     let slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
     let cfg = Arc::new(cfg);
 
@@ -297,24 +319,26 @@ async fn play(manager: Arc<Songbird>, guild: GuildId, channel: ChannelId, cfg: A
         }
         let (queued_at, call) = shared.next().await;
         if queued_at.elapsed() > cfg.max_wait {
-            report(Event::Dropped(format!("{} waited longer than {} s for its turn, so it wasn't played", call.label, cfg.max_wait.as_secs())));
+            let why = format!("{} waited longer than {} s for its turn, so it wasn't played", call.label, cfg.max_wait.as_secs());
+            report(Event::Dropped { call: call.call, why });
             continue;
         }
         // Kicked, moved or disconnected since the last call: join again first.
         if let Err(e) = ensure_joined(&manager, guild, channel).await {
             online = false;
             report(Event::State(LinkState::Down(format!("can't join the voice channel ({e}); {JOIN_HELP}"))));
-            report(Event::Dropped(format!("{} wasn't played: not in the voice channel", call.label)));
+            report(Event::Dropped { call: call.call, why: format!("{} wasn't played: not in the voice channel", call.label) });
             continue;
         }
         let Some(handler) = manager.get(guild) else {
             online = false;
+            report(Event::Dropped { call: call.call, why: format!("{} wasn't played: not in the voice channel", call.label) });
             continue;
         };
         let seconds = call.seconds();
         let bytes: Vec<u8> = call.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         handler.lock().await.play_input(RawAdapter::new(Cursor::new(bytes), call.rate, 1).into());
-        report(Event::Played);
+        report(Event::Played { call: call.call, waited: queued_at.elapsed() });
         tokio::time::sleep(Duration::from_secs_f64(seconds) + GAP).await;
     }
 }

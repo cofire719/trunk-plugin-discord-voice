@@ -54,6 +54,8 @@ pub fn gain_from_percent(percent: u32) -> f32 {
 /// A call's audio, whole and ready to play.
 #[derive(Debug, PartialEq)]
 pub struct Finished {
+    /// The recorder's number for the call.
+    pub call: u32,
     pub label: String,
     pub rate: u32,
     pub samples: Vec<f32>,
@@ -66,6 +68,7 @@ impl Finished {
 }
 
 struct Buf {
+    id: u32,
     label: String,
     rate: u32,
     samples: Vec<f32>,
@@ -77,7 +80,7 @@ impl Buf {
         if (self.samples.len() as f32) < self.rate as f32 * MIN_CALL_SECS {
             return None;
         }
-        Some(Finished { label: self.label, rate: self.rate, samples: self.samples })
+        Some(Finished { call: self.id, label: self.label, rate: self.rate, samples: self.samples })
     }
 }
 
@@ -93,12 +96,12 @@ impl Collector {
     }
 
     pub fn start(&mut self, call: u32, label: String, now: Instant) {
-        self.calls.entry(call).or_insert(Buf { label, rate: 8000, samples: Vec::new(), last: now });
+        self.calls.entry(call).or_insert(Buf { id: call, label, rate: 8000, samples: Vec::new(), last: now });
     }
 
     pub fn audio(&mut self, call: u32, rate: u32, samples: &[i16], now: Instant) {
         let gain = self.gain;
-        let b = self.calls.entry(call).or_insert_with(|| Buf { label: format!("call {call}"), rate: 8000, samples: Vec::new(), last: now });
+        let b = self.calls.entry(call).or_insert_with(|| Buf { id: call, label: format!("call {call}"), rate: 8000, samples: Vec::new(), last: now });
         if b.samples.is_empty() && rate > 0 {
             b.rate = rate;
         }
@@ -112,10 +115,11 @@ impl Collector {
         self.calls.remove(&call).and_then(Buf::finish)
     }
 
-    /// Calls that went quiet without an end are released, so they aren't kept forever.
-    pub fn flush_idle(&mut self, now: Instant, idle: Duration) -> Vec<Finished> {
+    /// Calls that went quiet without an end are released, so they aren't kept forever: each with its
+    /// audio, or nothing if there was too little to play.
+    pub fn flush_idle(&mut self, now: Instant, idle: Duration) -> Vec<(u32, Option<Finished>)> {
         let stale: Vec<u32> = self.calls.iter().filter(|(_, b)| now.saturating_duration_since(b.last) > idle).map(|(&id, _)| id).collect();
-        stale.into_iter().filter_map(|id| self.calls.remove(&id)).filter_map(Buf::finish).collect()
+        stale.into_iter().filter_map(|id| self.calls.remove(&id).map(|b| (id, b.finish()))).collect()
     }
 
     #[cfg(test)]
@@ -180,6 +184,7 @@ mod tests {
         c.audio(7, 8000, &[16384; 4000], t);
         c.audio(7, 8000, &[-16384; 4000], t);
         let f = c.end(7).expect("a second of speech plays");
+        assert_eq!(f.call, 7);
         assert_eq!(f.label, "county 4272");
         assert_eq!(f.rate, 8000);
         assert_eq!(f.samples.len(), 8000);
@@ -250,8 +255,21 @@ mod tests {
         c.audio(2, 8000, &[1000; 8000], t + Duration::from_secs(14));
         let out = c.flush_idle(t + Duration::from_secs(16), Duration::from_secs(15));
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].label, "quiet");
+        assert_eq!(out[0].0, 1);
+        assert_eq!(out[0].1.as_ref().unwrap().label, "quiet");
         assert_eq!(c.open(), 1);
         assert!(c.flush_idle(t + Duration::from_secs(16), Duration::from_secs(15)).is_empty());
+    }
+
+    #[test]
+    fn a_short_call_that_never_ends_is_released_as_nothing_to_play() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0);
+        c.audio(5, 8000, &[100; 400], t);
+        let out = c.flush_idle(t + Duration::from_secs(20), Duration::from_secs(15));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 5);
+        assert!(out[0].1.is_none());
+        assert_eq!(c.open(), 0);
     }
 }
