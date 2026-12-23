@@ -119,6 +119,8 @@ jobs:
 
   release:
     needs: [meta, build]
+    # Runs when the builds that must be there succeeded, even if the macOS one is still waiting for a Mac.
+    if: ${{ !cancelled() && needs.meta.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -129,6 +131,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { pattern: dist-*, path: dist, merge-multiple: true }
+      - name: Check the builds that must be there (macOS may follow later)
+        run: |
+          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            ls dist | grep -qF -- "-$t." || { echo "::error::no build for $t"; exit 1; }
+          done
+          ls dist | grep -qF universal-apple-darwin || echo "::warning::no macOS build in this release yet"
       - name: Checksums
         run: |
           cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
