@@ -52,7 +52,7 @@ jobs:
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest }
           # One binary for Apple silicon and Intel, built on an Apple-silicon Mac, which compiles for both (the Intel runner
           # was often unavailable):
-          - { target: universal-apple-darwin, os: macos-15 }
+          # - { target: universal-apple-darwin, os: macos-15 }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     runs-on: ${{ matrix.os }}
     env:
