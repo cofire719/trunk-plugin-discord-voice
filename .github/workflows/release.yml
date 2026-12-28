@@ -76,6 +76,7 @@ jobs:
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
+        env: { MACOSX_DEPLOYMENT_TARGET: "12.0" }
         run: |
           cargo build --locked --release --target aarch64-apple-darwin
           cargo build --locked --release --target x86_64-apple-darwin
