@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+The macOS build is back: this release includes the Mac archive. No code changes.
+
 ## [0.2.1]
 
 - **A stream that isn't finished no longer stops the others.** A stream with a bot token but no voice channel (or the
