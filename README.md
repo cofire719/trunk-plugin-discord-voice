@@ -15,6 +15,11 @@ traffic, on a phone or a computer, without listening to a feed or opening anothe
   waited longer than **Max wait** (30 s unless you change it) is dropped rather than played late.
 - **Priority talkgroups.** List the talkgroups that matter most, and their calls play ahead of the rest
   when calls are waiting. A call that is already playing is never cut off.
+- **Hold a talkgroup from Discord.** When something important is happening, someone with permission types
+  `/hold` and a talkgroup, and only that talkgroup plays until the hold runs out or someone types `/release`.
+  See [Holding a talkgroup](#holding-a-talkgroup-from-discord). Off until you turn it on.
+- **Steady loudness.** Each call is brought to about the same loudness, so quiet radio audio is easy to hear
+  without turning Volume up, and loud calls don't jump out. Loud moments are eased, not cut off.
 - **Shows what's playing.** While a call plays, the bot's status in Discord says "Playing" and the
   talkgroup's name (its number, if the recorder has no name for it).
 - **Nobody listening, nothing played.** While no one else is in the voice channel, calls are skipped
@@ -49,7 +54,8 @@ Each stream needs a Discord bot of your own. It's free and takes a few minutes. 
    private, and never post it. You don't need any of the "privileged intents" switches.
 3. Open **OAuth2**, then **URL Generator**. Tick the scope **bot**, then under permissions tick **View Channels**,
    **Connect** and **Speak**. Open the link it makes and add the bot to your server (you need the
-   Manage Server permission there).
+   Manage Server permission there). To use the `/hold` commands, also tick the scope **applications.commands**
+   (see below).
 4. In Discord, open **Settings, Advanced** and turn on **Developer Mode**. Make a voice channel for the
    radio, press and hold it (or right-click) and choose **Copy Channel ID**.
 5. In the plugin's settings, add a stream, paste the token and the channel ID, choose the system and
@@ -59,6 +65,35 @@ The bot joins the channel as soon as the plugin starts and stays there.
 
 A bot can sit in only one voice channel per server. For a second channel (fire in one, police in
 another) make a second bot and add a second stream.
+
+## Holding a talkgroup from Discord
+
+When something important is going on, you can hear just that talkgroup. Turn on **Let people in Discord hold a
+talkgroup** in the stream's settings and apply. The bot then adds three commands to your server:
+
+| Command | What it does |
+|---|---|
+| `/hold talkgroup:8240` | Plays only that talkgroup. Every other call is skipped (shown as Skipped, "on hold") until the time is up. A call that is already playing is not cut off. The talkgroup box suggests talkgroups heard lately, with their names, as you type. Add `minutes:` to choose how long (up to 240) |
+| `/release` | Ends the hold. Every call plays again |
+| `/held` | Shows what is held, who asked, and until when. Only you see the answer |
+
+A hold ends by itself, so a forgotten hold can't silence the channel overnight. When it does, the bot says so in the
+voice channel's chat, if it may write there (give it **Send Messages** on that channel; it's not needed otherwise).
+A new `/hold` replaces the one before it.
+
+**Who can use it.** `/hold` and `/release` work for people who can manage the server, and for anyone with a role you list in
+**Who can hold**. To get a role's ID, turn on Developer Mode (Settings, Advanced), open Server Settings, Roles, press and
+hold (or right-click) the role and choose **Copy Role ID**. `/held` works for everyone. Anyone else who tries `/hold` is told they
+can't, and nothing changes.
+
+**Adding the commands to a bot you already set up.** The bot needs the **applications.commands** scope. On the
+Developer Portal's **OAuth2**, **URL Generator** page, tick **bot** and **applications.commands** (and the same permissions as
+before), open the link and choose your server. The bot stays in the channel. Then restart the plugin (or apply the settings).
+If the bot lacks the scope, the log says so, and calls play as usual.
+
+Turning the setting off removes the three commands from the server the next time the plugin starts.
+
+A hold is by talkgroup number. If a stream plays more than one system and two of them use the same number, a hold applies to both.
 
 ## Settings
 
@@ -71,11 +106,15 @@ another) make a second bot and add a second stream.
 | Talkgroups | The talkgroups to play. Empty: all of the system's |
 | Bot token | From the Bot page (Reset Token). Kept in the recorder's settings and never written to its log |
 | Voice channel ID | The channel to play into. Pasting the channel's link works too |
-| Volume, percent | 100 is as recorded. Raise it if calls are quiet; loud ones are held at the limit, not distorted |
+| Volume, percent | 100 is the loudness that "Even out the loudness" aims for (or as recorded, if that is off). Up to 400. Loud moments are eased towards the limit, not cut off |
+| Even out the loudness | On (the default): each call is brought to about the same loudness before the volume applies. If you raised Volume to make up for quiet calls, lower it back towards 100 |
 | Max wait, seconds | A call waiting longer than this for its turn is dropped |
 | Priority talkgroups | Talkgroup numbers with commas between them, such as `4272, 4273`. Their calls play ahead of the others. Empty: none |
 | Only play when someone is listening | On (the default): calls are skipped while nobody else is in the voice channel |
 | Show the talkgroup in the bot's status | On (the default): the bot's status says which talkgroup is playing |
+| Let people in Discord hold a talkgroup | Off (the default). On: the bot adds the commands `/hold`, `/release` and `/held` to the server |
+| Who can hold | Role IDs with commas between them. People with one of these roles, and anyone who can manage the server, may use `/hold` and `/release`. Empty: only people who can manage the server |
+| Hold length, minutes | How long `/hold` lasts when it isn't told (30 unless you change it). Up to 240 |
 
 ## If it doesn't work
 

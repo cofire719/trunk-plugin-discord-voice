@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0]
+
+- **Hold a talkgroup from Discord.** New slash commands, off until you turn on **Let people in Discord hold a talkgroup**:
+  `/hold talkgroup:8240` plays only that talkgroup for a while (30 minutes unless you choose, up to 240; it ends by itself),
+  `/release` goes back to every call, and `/held` shows what is held. The talkgroup box suggests talkgroups heard lately, with their
+  names. People who can manage the server may use it, and so may anyone with a role listed in **Who can hold**. A call that is
+  already playing is never cut off. The bot needs the **applications.commands** scope; see the README. Without it the log says so
+  and calls play as before.
+- **Calls are louder and steadier.** Radio audio comes out of the recorder quiet, and calls differ in level, so the volume had to be
+  set very high (the setting stopped at 400, and anything above it was quietly treated as 400). New setting **Even out the loudness**
+  (on by default) brings each call to about the same loudness before **Volume** applies. **If you raised Volume to make up for quiet
+  calls, lower it back towards 100 after updating.**
+- **Loud calls are no longer cut off.** A call that went past full scale was clipped, which sounds harsh. It is now eased towards the
+  limit instead.
+- The bot needs no new permissions. (Telling the voice channel that a hold ran out needs **Send Messages** there, and is skipped if the
+  bot can't.)
+
 ## 0.2.2
 
 The macOS build is back: this release includes the Mac archive. No code changes.

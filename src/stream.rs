@@ -10,9 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serenity::all::Interaction;
 use serenity::async_trait;
+use serenity::builder::{CreateAutocompleteResponse, CreateCommand, CreateCommandOption, CreateInteractionResponse, CreateInteractionResponseMessage};
 use serenity::client::{Client, Context, EventHandler};
 use serenity::gateway::ActivityData;
+use serenity::model::application::{CommandInteraction, CommandOptionType, ResolvedValue};
 use serenity::model::channel::{Channel, ChannelType};
 use serenity::model::gateway::Ready;
 use serenity::model::guild::Guild;
@@ -24,10 +27,16 @@ use songbird::{SerenityInit, Songbird};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
-use crate::logic::{Collector, Finished, Gate, Listeners, PlayQueue};
+use crate::logic::{
+    choice_name, hold_length, may_hold, parse_hold_target, Collector, Finished, Gate, HoldCheck, HoldState, Listeners, PlayQueue, Recent, MAX_HOLD_MINUTES,
+};
 
 /// Calls waiting to play: the oldest are dropped past this many.
 const QUEUE_LIMIT: usize = 64;
+/// Talkgroups remembered for the command's suggestions.
+const RECENT_LIMIT: usize = 200;
+/// Discord lists at most this many suggestions.
+const SUGGESTIONS: usize = 25;
 /// A pause between calls, so one doesn't run into the next.
 const GAP: Duration = Duration::from_millis(400);
 /// A call with no end is released after this much quiet.
@@ -50,11 +59,19 @@ pub struct StreamConfig {
     pub skip_empty: bool,
     /// The bot's status says which talkgroup is playing.
     pub show_playing: bool,
+    /// Each call is brought to a steady loudness before the volume applies.
+    pub level: bool,
+    /// The bot adds /hold, /release and /held to the server.
+    pub commands: bool,
+    /// Roles (besides server managers) that may use /hold and /release.
+    pub hold_roles: Vec<u64>,
+    /// How long /hold lasts when it isn't told.
+    pub hold_minutes: u32,
 }
 
 /// What the plugin tells a stream.
 pub enum Cmd {
-    Start { call: u32, label: String, priority: bool },
+    Start { call: u32, label: String, priority: bool, talkgroup: u32 },
     Audio { call: u32, rate: u32, samples: Vec<i16> },
     End { call: u32 },
 }
@@ -150,6 +167,10 @@ struct Shared {
     me: AtomicU64,
     /// The server the voice channel is in, once known.
     guild: Mutex<Option<GuildId>>,
+    /// The talkgroup held, if one is.
+    hold: Mutex<HoldState>,
+    /// The talkgroups heard lately, for the command's suggestions.
+    recent: Mutex<Recent>,
 }
 
 impl Shared {
@@ -160,6 +181,8 @@ impl Shared {
             listeners: Mutex::new(Listeners::default()),
             me: AtomicU64::new(0),
             guild: Mutex::new(None),
+            hold: Mutex::new(HoldState::default()),
+            recent: Mutex::new(Recent::new(RECENT_LIMIT)),
         }
     }
 
@@ -189,7 +212,17 @@ impl Shared {
 const NOBODY: &str = "nobody was in the voice channel";
 
 /// Queues a whole call, and reports the one that was pushed out if the queue was full.
-fn enqueue(shared: &Shared, report: &Report, skip_empty: bool, f: Finished) {
+fn enqueue(shared: &Shared, report: &Report, skip_empty: bool, mut f: Finished) {
+    // A held talkgroup plays ahead of the rest; any other is skipped while the hold lasts.
+    let check = shared.hold.lock().unwrap().check(f.talkgroup, Instant::now());
+    match check {
+        HoldCheck::Blocked(held) => {
+            report(Event::Skipped { call: f.call, why: format!("on hold: only talkgroup {held} is playing") });
+            return;
+        }
+        HoldCheck::Held => f.priority = true,
+        HoldCheck::Free => {}
+    }
     if skip_empty && !shared.anyone() {
         report(Event::Skipped { call: f.call, why: NOBODY.into() });
         return;
@@ -200,14 +233,17 @@ fn enqueue(shared: &Shared, report: &Report, skip_empty: bool, f: Finished) {
 }
 
 /// Gathers each call's chunks, and queues the calls that are whole.
-async fn collect(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, gain: f32, skip_empty: bool, report: Report) {
-    let mut col = Collector::new(gain);
+async fn collect(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, gain: f32, level: bool, skip_empty: bool, report: Report) {
+    let mut col = Collector::new(gain, level);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 None => break,
-                Some(Cmd::Start { call, label, priority }) => col.start(call, label, priority, Instant::now()),
+                Some(Cmd::Start { call, label, priority, talkgroup }) => {
+                    shared.recent.lock().unwrap().note(talkgroup, &label);
+                    col.start(call, label, priority, talkgroup, Instant::now());
+                }
                 Some(Cmd::Audio { call, rate, samples }) => col.audio(call, rate, &samples, Instant::now()),
                 Some(Cmd::End { call }) => match col.end(call) {
                     Some(f) => enqueue(&shared, &report, skip_empty, f),
@@ -229,7 +265,7 @@ async fn collect(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, gain
 /// Keeps the bot connected until told to stop.
 async fn run(cfg: StreamConfig, rx: mpsc::UnboundedReceiver<Cmd>, report: Report, mut stop: watch::Receiver<bool>) {
     let shared = Arc::new(Shared::new());
-    let collector = tokio::spawn(collect(rx, shared.clone(), cfg.gain, cfg.skip_empty, report.clone()));
+    let collector = tokio::spawn(collect(rx, shared.clone(), cfg.gain, cfg.level, cfg.skip_empty, report.clone()));
     let slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
     let cfg = Arc::new(cfg);
 
@@ -317,6 +353,7 @@ impl EventHandler for Handler {
                 return;
             }
         };
+        self.setup_commands(&ctx, guild).await;
         let Some(manager) = songbird::get(&ctx).await else {
             (self.report)(Event::State(LinkState::Refused("the voice part of the bot didn't start".into())));
             return;
@@ -358,11 +395,175 @@ impl EventHandler for Handler {
         self.shared.listeners.lock().unwrap().set(members, me);
     }
 
+    /// Someone used one of the slash commands, or is typing a talkgroup for /hold.
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        if !self.cfg.commands {
+            return;
+        }
+        match interaction {
+            Interaction::Autocomplete(cmd) => self.suggest(&ctx, &cmd).await,
+            Interaction::Command(cmd) => self.command(&ctx, &cmd).await,
+            _ => {}
+        }
+    }
+
     /// Someone joined, moved or left a voice channel.
     async fn voice_state_update(&self, _ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
         let me = self.shared.me.load(Ordering::SeqCst);
         let here = new.channel_id == Some(ChannelId::new(self.cfg.channel));
         self.shared.listeners.lock().unwrap().moved(new.user_id.get(), me, here);
+    }
+}
+
+/// The slash commands, by name.
+const COMMAND_NAMES: [&str; 3] = ["hold", "release", "held"];
+
+/// What the bot adds to the server.
+fn commands() -> Vec<CreateCommand> {
+    vec![
+        CreateCommand::new("hold")
+            .description("Play only one talkgroup for a while")
+            .dm_permission(false)
+            .add_option(
+                CreateCommandOption::new(CommandOptionType::String, "talkgroup", "The talkgroup's number, or pick one heard lately")
+                    .required(true)
+                    .set_autocomplete(true),
+            )
+            .add_option(
+                CreateCommandOption::new(CommandOptionType::Integer, "minutes", "How long to hold it (it ends by itself)")
+                    .min_int_value(1)
+                    .max_int_value(u64::from(MAX_HOLD_MINUTES)),
+            ),
+        CreateCommand::new("release").description("Go back to playing every call").dm_permission(false),
+        CreateCommand::new("held").description("Show which talkgroup is held").dm_permission(false),
+    ]
+}
+
+/// Discord's clock markup: shows the time in each reader's own time zone.
+fn clock(after: Duration) -> String {
+    let at = std::time::SystemTime::now().checked_add(after).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    format!("<t:{at}:t>")
+}
+
+/// A reply to a command: in the channel for everyone to see, or only for the one who asked.
+async fn reply(ctx: &Context, cmd: &CommandInteraction, text: String, everyone: bool) {
+    let message = CreateInteractionResponseMessage::new().content(text).ephemeral(!everyone);
+    let _ = cmd.create_response(&ctx.http, CreateInteractionResponse::Message(message)).await;
+}
+
+impl Handler {
+    /// Adds the commands to the server (or takes them away, if they're switched off).
+    async fn setup_commands(&self, ctx: &Context, guild: GuildId) {
+        if self.cfg.commands {
+            match guild.set_commands(&ctx.http, commands()).await {
+                Ok(_) => (self.report)(Event::Info("the commands /hold, /release and /held are ready in the server".into())),
+                Err(e) => (self.report)(Event::Info(format!(
+                    "couldn't add the commands /hold, /release and /held ({e}). Invite the bot again with the applications.commands scope \
+                     (see the plugin's README). Calls play as usual meanwhile"
+                ))),
+            }
+        } else if let Ok(found) = guild.get_commands(&ctx.http).await {
+            // Switched off: remove only our own commands, if an earlier run added them.
+            for c in found.into_iter().filter(|c| COMMAND_NAMES.contains(&c.name.as_str())) {
+                let _ = guild.delete_command(&ctx.http, c.id).await;
+            }
+        }
+    }
+
+    /// The talkgroups heard lately, as the list under /hold.
+    async fn suggest(&self, ctx: &Context, cmd: &CommandInteraction) {
+        let typed = cmd.data.autocomplete().map(|a| a.value.to_string()).unwrap_or_default();
+        let found = self.shared.recent.lock().unwrap().find(&typed, SUGGESTIONS);
+        let mut response = CreateAutocompleteResponse::new();
+        for (n, label) in found {
+            response = response.add_string_choice(choice_name(n, &label), n.to_string());
+        }
+        let _ = cmd.create_response(&ctx.http, CreateInteractionResponse::Autocomplete(response)).await;
+    }
+
+    async fn command(&self, ctx: &Context, cmd: &CommandInteraction) {
+        let who = cmd.member.as_ref().map_or_else(|| cmd.user.name.clone(), |m| m.display_name().to_string());
+        if cmd.data.name == "held" {
+            let now = Instant::now();
+            let text = match self.shared.hold.lock().unwrap().active(now) {
+                Some(h) => format!(
+                    "Holding **{}** ({}), asked by {}. Other talkgroups are skipped until {}.",
+                    h.label,
+                    h.talkgroup,
+                    h.by,
+                    clock(h.until.saturating_duration_since(now))
+                ),
+                None => "Nothing is held: every call plays.".to_string(),
+            };
+            return reply(ctx, cmd, text, false).await;
+        }
+        let (manages, roles) = match &cmd.member {
+            Some(m) => (m.permissions.is_some_and(|p| p.administrator() || p.manage_guild()), m.roles.iter().map(|r| r.get()).collect::<Vec<u64>>()),
+            None => (false, Vec::new()),
+        };
+        if !may_hold(manages, &roles, &self.cfg.hold_roles) {
+            let text = if self.cfg.hold_roles.is_empty() {
+                "Only people who can manage the server may do that."
+            } else {
+                "Only people who can manage the server, or who have one of the hold roles, may do that."
+            };
+            return reply(ctx, cmd, text.into(), false).await;
+        }
+        match cmd.data.name.as_str() {
+            "hold" => self.hold(ctx, cmd, who).await,
+            "release" => {
+                let released = self.shared.hold.lock().unwrap().release(Instant::now());
+                let text = match released {
+                    Some(h) => {
+                        (self.report)(Event::Info(format!("hold on {} ({}) ended by {who}", h.label, h.talkgroup)));
+                        format!("{who} ended the hold on **{}** ({}). Every call plays again.", h.label, h.talkgroup)
+                    }
+                    None => return reply(ctx, cmd, "Nothing is held.".into(), false).await,
+                };
+                reply(ctx, cmd, text, true).await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn hold(&self, ctx: &Context, cmd: &CommandInteraction, who: String) {
+        let mut typed = String::new();
+        let mut minutes = None;
+        for o in cmd.data.options() {
+            match (o.name, o.value) {
+                ("talkgroup", ResolvedValue::String(s)) => typed = s.to_string(),
+                ("minutes", ResolvedValue::Integer(m)) => minutes = Some(m),
+                _ => {}
+            }
+        }
+        let now = Instant::now();
+        let started = {
+            let recent = self.shared.recent.lock().unwrap();
+            parse_hold_target(&typed, &recent).map(|tg| (tg, recent.label_of(tg).map_or_else(|| format!("talkgroup {tg}"), str::to_string)))
+        };
+        let (tg, label) = match started {
+            Ok(x) => x,
+            Err(e) => return reply(ctx, cmd, format!("{e}."), false).await,
+        };
+        let len = hold_length(minutes, self.cfg.hold_minutes);
+        let hold = self.shared.hold.lock().unwrap().start(tg, label.clone(), who.clone(), now, len);
+        (self.report)(Event::Info(format!("{who} is holding {label} ({tg}) for {} min", len.as_secs() / 60)));
+        // When the time is up, say so in the voice channel's chat (if the bot may write there).
+        let (shared, report, http, channel, id) = (self.shared.clone(), self.report.clone(), ctx.http.clone(), ChannelId::new(self.cfg.channel), hold.id);
+        tokio::spawn(async move {
+            tokio::time::sleep(len).await;
+            let ended = shared.hold.lock().unwrap().expire(id, Instant::now());
+            if let Some(h) = ended {
+                report(Event::Info(format!("the hold on {} ({}) ran out", h.label, h.talkgroup)));
+                let _ = channel.say(&http, format!("The hold on **{}** ({}) ran out. Every call plays again.", h.label, h.talkgroup)).await;
+            }
+        });
+        let text = format!(
+            "{who} is holding **{label}** ({tg}) for {} min. Other talkgroups are skipped until {}, or until someone uses /release.",
+            len.as_secs() / 60,
+            clock(len)
+        );
+        reply(ctx, cmd, text, true).await;
     }
 }
 
@@ -415,6 +616,12 @@ async fn play(ctx: Context, manager: Arc<Songbird>, guild: GuildId, channel: Cha
         } else {
             shared.next().await
         };
+        // A hold may have started while the call waited.
+        let blocked = shared.hold.lock().unwrap().check(call.talkgroup, Instant::now());
+        if let HoldCheck::Blocked(held) = blocked {
+            report(Event::Skipped { call: call.call, why: format!("on hold: only talkgroup {held} is playing") });
+            continue;
+        }
         if queued_at.elapsed() > cfg.max_wait {
             let why = format!("{} waited longer than {} s for its turn, so it wasn't played", call.label, cfg.max_wait.as_secs());
             report(Event::Dropped { call: call.call, why });
@@ -445,5 +652,48 @@ async fn play(ctx: Context, manager: Arc<Songbird>, guild: GuildId, channel: Cha
         }
         report(Event::Played { call: call.call, waited: queued_at.elapsed() });
         tokio::time::sleep(Duration::from_secs_f64(seconds) + GAP).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Discord rejects a command list that breaks its limits, and the bot would then have no commands: check them here.
+    #[test]
+    fn the_commands_meet_discords_limits() {
+        let list = serde_json::to_value(commands()).unwrap();
+        let list = list.as_array().unwrap();
+        assert_eq!(list.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), COMMAND_NAMES);
+        for c in list {
+            let name = c["name"].as_str().unwrap();
+            assert!(name.len() <= 32 && name.chars().all(|ch| ch.is_ascii_lowercase()), "{name}");
+            assert!(!c["description"].as_str().unwrap().is_empty() && c["description"].as_str().unwrap().chars().count() <= 100);
+            assert_eq!(c["dm_permission"], false, "{name} must not work in direct messages");
+            for o in c["options"].as_array().into_iter().flatten() {
+                let n = o["name"].as_str().unwrap();
+                assert!(n.len() <= 32 && n.chars().all(|ch| ch.is_ascii_lowercase()), "{n}");
+                assert!(o["description"].as_str().unwrap().chars().count() <= 100);
+            }
+        }
+        let hold = &list[0];
+        let options = hold["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["name"], "talkgroup");
+        assert_eq!(options[0]["type"], 3, "a string, so a typed number works as well as a pick");
+        assert_eq!(options[0]["required"], true);
+        assert_eq!(options[0]["autocomplete"], true);
+        assert_eq!(options[1]["name"], "minutes");
+        assert_eq!(options[1]["type"], 4);
+        assert_eq!(options[1]["min_value"], 1);
+        assert_eq!(options[1]["max_value"], MAX_HOLD_MINUTES);
+        // Required options come first, as Discord demands.
+        assert_ne!(options[1]["required"], true);
+    }
+
+    #[test]
+    fn a_clock_is_discords_time_markup() {
+        let c = clock(Duration::from_secs(60));
+        assert!(c.starts_with("<t:") && c.ends_with(":t>"), "{c}");
     }
 }

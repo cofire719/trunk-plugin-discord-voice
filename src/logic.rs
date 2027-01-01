@@ -59,6 +59,8 @@ pub struct Finished {
     pub label: String,
     /// Plays ahead of calls that aren't priority.
     pub priority: bool,
+    /// The talkgroup it's on (0 if the plugin only ever saw its audio).
+    pub talkgroup: u32,
     pub rate: u32,
     pub samples: Vec<f32>,
 }
@@ -73,17 +75,23 @@ struct Buf {
     id: u32,
     label: String,
     priority: bool,
+    talkgroup: u32,
     rate: u32,
     samples: Vec<f32>,
     last: Instant,
 }
 
 impl Buf {
-    fn finish(self) -> Option<Finished> {
+    /// The call's audio as it will play: levelled if asked, at the chosen volume, and never past full scale.
+    fn finish(mut self, gain: f32, level: bool) -> Option<Finished> {
         if (self.samples.len() as f32) < self.rate as f32 * MIN_CALL_SECS {
             return None;
         }
-        Some(Finished { call: self.id, label: self.label, priority: self.priority, rate: self.rate, samples: self.samples })
+        let boost = if level { leveling_gain(&self.samples) } else { 1.0 };
+        for s in &mut self.samples {
+            *s = soft_limit(*s * boost * gain);
+        }
+        Some(Finished { call: self.id, label: self.label, priority: self.priority, talkgroup: self.talkgroup, rate: self.rate, samples: self.samples })
     }
 }
 
@@ -91,23 +99,25 @@ impl Buf {
 pub struct Collector {
     calls: HashMap<u32, Buf>,
     gain: f32,
+    /// Bring each call to a steady loudness before the volume is applied.
+    level: bool,
 }
 
 impl Collector {
-    pub fn new(gain: f32) -> Self {
-        Collector { calls: HashMap::new(), gain }
+    pub fn new(gain: f32, level: bool) -> Self {
+        Collector { calls: HashMap::new(), gain, level }
     }
 
-    pub fn start(&mut self, call: u32, label: String, priority: bool, now: Instant) {
-        self.calls.entry(call).or_insert(Buf { id: call, label, priority, rate: 8000, samples: Vec::new(), last: now });
+    pub fn start(&mut self, call: u32, label: String, priority: bool, talkgroup: u32, now: Instant) {
+        self.calls.entry(call).or_insert(Buf { id: call, label, priority, talkgroup, rate: 8000, samples: Vec::new(), last: now });
     }
 
     pub fn audio(&mut self, call: u32, rate: u32, samples: &[i16], now: Instant) {
-        let gain = self.gain;
         let b = self.calls.entry(call).or_insert_with(|| Buf {
             id: call,
             label: format!("call {call}"),
             priority: false,
+            talkgroup: 0,
             rate: 8000,
             samples: Vec::new(),
             last: now,
@@ -117,19 +127,21 @@ impl Collector {
         }
         b.last = now;
         let room = (MAX_CALL_SECS * b.rate as usize).saturating_sub(b.samples.len());
-        b.samples.extend(samples.iter().take(room).map(|&s| (f32::from(s) / 32768.0 * gain).clamp(-1.0, 1.0)));
+        b.samples.extend(samples.iter().take(room).map(|&s| f32::from(s) / 32768.0));
     }
 
     /// The call ended: its audio, if there was enough to play.
     pub fn end(&mut self, call: u32) -> Option<Finished> {
-        self.calls.remove(&call).and_then(Buf::finish)
+        let (gain, level) = (self.gain, self.level);
+        self.calls.remove(&call).and_then(|b| b.finish(gain, level))
     }
 
     /// Calls that went quiet without an end are released, so they aren't kept forever: each with its
     /// audio, or nothing if there was too little to play.
     pub fn flush_idle(&mut self, now: Instant, idle: Duration) -> Vec<(u32, Option<Finished>)> {
         let stale: Vec<u32> = self.calls.iter().filter(|(_, b)| now.saturating_duration_since(b.last) > idle).map(|(&id, _)| id).collect();
-        stale.into_iter().filter_map(|id| self.calls.remove(&id).map(|b| (id, b.finish()))).collect()
+        let (gain, level) = (self.gain, self.level);
+        stale.into_iter().filter_map(|id| self.calls.remove(&id).map(|b| (id, b.finish(gain, level)))).collect()
     }
 
     #[cfg(test)]
@@ -241,6 +253,204 @@ impl Gate {
     }
 }
 
+/// Where levelling aims: the loudness (0 to 1, of full scale) that the call's louder moments reach.
+pub const LEVEL_TARGET: f32 = 0.4;
+/// The most a quiet call is raised (12 times, about 21 dB), so a burst of hiss isn't blown up into noise.
+pub const LEVEL_MAX_BOOST: f32 = 12.0;
+/// The most a loud call is turned down (to 0.3 of itself).
+pub const LEVEL_MIN_GAIN: f32 = 0.3;
+/// A call quieter than this (of full scale) is left as it is: there is no speech to level.
+const LEVEL_FLOOR: f32 = 0.002;
+
+/// How much to multiply a call by so its louder moments reach [`LEVEL_TARGET`]. Radio audio comes out of the
+/// recorder quiet, and calls differ a lot in level, so without this the volume has to be set very high.
+/// The level is the 99.5th percentile of the sample sizes, so one click doesn't set it.
+pub fn leveling_gain(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 1.0;
+    }
+    let mut mags: Vec<f32> = samples.iter().map(|s| s.abs()).collect();
+    let at = ((mags.len() as f32 * 0.995) as usize).min(mags.len() - 1);
+    let (_, level, _) = mags.select_nth_unstable_by(at, f32::total_cmp);
+    if *level < LEVEL_FLOOR {
+        return 1.0;
+    }
+    (LEVEL_TARGET / *level).clamp(LEVEL_MIN_GAIN, LEVEL_MAX_BOOST)
+}
+
+/// Keeps a sample inside full scale without the harsh sound of cutting it off: up to 0.8 it is left alone,
+/// past that it is eased towards 1.
+pub fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let a = x.abs();
+    if a <= KNEE {
+        return x;
+    }
+    let room = 1.0 - KNEE;
+    (KNEE + room * ((a - KNEE) / room).tanh()).copysign(x)
+}
+
+/// The longest a hold can last, in minutes.
+pub const MAX_HOLD_MINUTES: u32 = 240;
+
+/// How long a hold lasts: what was asked for, or the stream's setting, kept between 1 minute and the longest.
+pub fn hold_length(asked: Option<i64>, default_minutes: u32) -> Duration {
+    let minutes = asked.unwrap_or_else(|| i64::from(default_minutes)).clamp(1, i64::from(MAX_HOLD_MINUTES));
+    Duration::from_secs(minutes as u64 * 60)
+}
+
+/// Role IDs typed in a setting: the numbers, or `<@&number>` as Discord writes a role mention,
+/// separated by commas, spaces or semicolons. Empty is none.
+pub fn parse_role_ids(raw: &str) -> Result<Vec<u64>, String> {
+    let mut out = Vec::new();
+    for word in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        let digits = word.trim_start_matches("<@&").trim_end_matches('>');
+        match digits.parse::<u64>() {
+            Ok(n) if digits.len() >= 15 && n != 0 => out.push(n),
+            _ => {
+                return Err(format!(
+                    "'{word}' isn't a role ID. In Discord, turn on Developer Mode (Settings, Advanced), then open Server Settings, \
+                     Roles, and press and hold (or right-click) the role and choose Copy Role ID"
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a member may start or end a hold: anyone who manages the server, or who has one of the listed roles.
+pub fn may_hold(manages_server: bool, roles: &[u64], allowed: &[u64]) -> bool {
+    manages_server || roles.iter().any(|r| allowed.contains(r))
+}
+
+/// A talkgroup held: only its calls play, until the time is up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hold {
+    /// Tells one hold from the next, so a timer set for an earlier hold can't end a later one.
+    pub id: u64,
+    pub talkgroup: u32,
+    pub label: String,
+    /// Who asked for it.
+    pub by: String,
+    pub until: Instant,
+}
+
+/// What a hold means for a call.
+#[derive(Debug, PartialEq)]
+pub enum HoldCheck {
+    /// Nothing is held.
+    Free,
+    /// This call is on the held talkgroup.
+    Held,
+    /// Another talkgroup is held: this call is skipped.
+    Blocked(u32),
+}
+
+/// The hold on a stream, if there is one.
+#[derive(Default)]
+pub struct HoldState {
+    next: u64,
+    current: Option<Hold>,
+}
+
+impl HoldState {
+    /// Holds a talkgroup, in place of any hold there was.
+    pub fn start(&mut self, talkgroup: u32, label: String, by: String, now: Instant, len: Duration) -> Hold {
+        self.next += 1;
+        let hold = Hold { id: self.next, talkgroup, label, by, until: now + len };
+        self.current = Some(hold.clone());
+        hold
+    }
+
+    /// The hold, while its time isn't up.
+    pub fn active(&self, now: Instant) -> Option<&Hold> {
+        self.current.as_ref().filter(|h| now < h.until)
+    }
+
+    /// Ends the hold by hand: the hold that was in force, if there was one.
+    pub fn release(&mut self, now: Instant) -> Option<Hold> {
+        let hold = self.current.take();
+        hold.filter(|h| now < h.until)
+    }
+
+    /// The timer of hold `id` went off: ends it if it is still the one in force, so it can be announced once.
+    pub fn expire(&mut self, id: u64, now: Instant) -> Option<Hold> {
+        if self.current.as_ref().is_some_and(|h| h.id == id && now >= h.until) {
+            return self.current.take();
+        }
+        None
+    }
+
+    pub fn check(&self, talkgroup: u32, now: Instant) -> HoldCheck {
+        match self.active(now) {
+            None => HoldCheck::Free,
+            Some(h) if h.talkgroup == talkgroup => HoldCheck::Held,
+            Some(h) => HoldCheck::Blocked(h.talkgroup),
+        }
+    }
+}
+
+/// The talkgroups heard lately, newest first, for the command's suggestions.
+pub struct Recent {
+    items: Vec<(u32, String)>,
+    limit: usize,
+}
+
+impl Recent {
+    pub fn new(limit: usize) -> Self {
+        Recent { items: Vec::new(), limit: limit.max(1) }
+    }
+
+    pub fn note(&mut self, talkgroup: u32, label: &str) {
+        self.items.retain(|(n, _)| *n != talkgroup);
+        self.items.insert(0, (talkgroup, label.to_string()));
+        self.items.truncate(self.limit);
+    }
+
+    pub fn label_of(&self, talkgroup: u32) -> Option<&str> {
+        self.items.iter().find(|(n, _)| *n == talkgroup).map(|(_, l)| l.as_str())
+    }
+
+    /// Talkgroups whose number starts with what was typed, or whose name has it in it; with nothing typed, the latest.
+    pub fn find(&self, typed: &str, max: usize) -> Vec<(u32, String)> {
+        let q = typed.trim().to_lowercase();
+        self.items.iter().filter(|(n, l)| q.is_empty() || n.to_string().starts_with(&q) || l.to_lowercase().contains(&q)).take(max).cloned().collect()
+    }
+}
+
+/// How a suggestion reads in Discord's list (it allows 100 characters).
+pub fn choice_name(talkgroup: u32, label: &str) -> String {
+    let n = talkgroup.to_string();
+    let text = if label.contains(&n) { label.to_string() } else { format!("{n} · {label}") };
+    text.chars().take(100).collect()
+}
+
+/// The talkgroup meant by what was typed or picked: its number, or the start of a suggestion like "8240 · Fire dispatch",
+/// or a name that only one recently heard talkgroup has.
+pub fn parse_hold_target(raw: &str, recent: &Recent) -> Result<u32, String> {
+    let t = raw.trim();
+    if let Ok(n) = t.parse::<u32>() {
+        if n > 0 {
+            return Ok(n);
+        }
+    }
+    let lead: String = t.chars().take_while(char::is_ascii_digit).collect();
+    let after = &t[lead.len()..];
+    if !lead.is_empty() && after.starts_with(|c: char| c.is_whitespace() || c == '·') {
+        if let Ok(n) = lead.parse::<u32>() {
+            if n > 0 {
+                return Ok(n);
+            }
+        }
+    }
+    let hits = recent.find(t, 2);
+    match hits.as_slice() {
+        [(n, _)] if !t.is_empty() => Ok(*n),
+        [_, _] => Err(format!("More than one talkgroup matches '{t}'. Type the talkgroup's number instead")),
+        _ => Err(format!("'{t}' isn't a talkgroup this bot has heard lately. Type its number, such as 8240")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,13 +502,14 @@ mod tests {
     #[test]
     fn a_call_is_collected_and_ended() {
         let t = Instant::now();
-        let mut c = Collector::new(1.0);
-        c.start(7, "county 4272".into(), false, t);
+        let mut c = Collector::new(1.0, false);
+        c.start(7, "county 4272".into(), false, 4272, t);
         c.audio(7, 8000, &[16384; 4000], t);
         c.audio(7, 8000, &[-16384; 4000], t);
         let f = c.end(7).expect("a second of speech plays");
         assert_eq!(f.call, 7);
         assert_eq!(f.label, "county 4272");
+        assert_eq!(f.talkgroup, 4272);
         assert_eq!(f.rate, 8000);
         assert_eq!(f.samples.len(), 8000);
         assert_eq!(f.samples[0], 0.5);
@@ -311,8 +522,8 @@ mod tests {
     #[test]
     fn a_squelch_burst_is_not_played() {
         let t = Instant::now();
-        let mut c = Collector::new(1.0);
-        c.start(1, "x".into(), false, t);
+        let mut c = Collector::new(1.0, false);
+        c.start(1, "x".into(), false, 0, t);
         c.audio(1, 8000, &[100; 800], t);
         assert!(c.end(1).is_none());
         assert_eq!(c.open(), 0);
@@ -321,7 +532,7 @@ mod tests {
     #[test]
     fn audio_without_a_start_still_plays() {
         let t = Instant::now();
-        let mut c = Collector::new(1.0);
+        let mut c = Collector::new(1.0, false);
         c.audio(9, 8000, &[1000; 8000], t);
         assert_eq!(c.end(9).unwrap().label, "call 9");
     }
@@ -329,8 +540,8 @@ mod tests {
     #[test]
     fn the_sample_rate_comes_from_the_audio() {
         let t = Instant::now();
-        let mut c = Collector::new(1.0);
-        c.start(3, "x".into(), false, t);
+        let mut c = Collector::new(1.0, false);
+        c.start(3, "x".into(), false, 0, t);
         c.audio(3, 16000, &[5; 16000], t);
         let f = c.end(3).unwrap();
         assert_eq!(f.rate, 16000);
@@ -340,18 +551,19 @@ mod tests {
     #[test]
     fn gain_is_applied_and_clipped() {
         let t = Instant::now();
-        let mut c = Collector::new(2.0);
+        let mut c = Collector::new(2.0, false);
         c.audio(1, 8000, &[8192; 4000], t);
         c.audio(1, 8000, &[30000; 4000], t);
         let f = c.end(1).unwrap();
         assert_eq!(f.samples[0], 0.5);
-        assert_eq!(f.samples[7999], 1.0);
+        // Twice 0.92 would be past full scale: it is eased in, not cut off.
+        assert!(f.samples[7999] > 0.9 && f.samples[7999] < 1.0, "{}", f.samples[7999]);
     }
 
     #[test]
     fn a_long_call_is_cut() {
         let t = Instant::now();
-        let mut c = Collector::new(1.0);
+        let mut c = Collector::new(1.0, false);
         for _ in 0..(MAX_CALL_SECS + 30) {
             c.audio(1, 8000, &[1000; 8000], t);
         }
@@ -361,10 +573,10 @@ mod tests {
     #[test]
     fn calls_that_never_end_are_released() {
         let t = Instant::now();
-        let mut c = Collector::new(1.0);
-        c.start(1, "quiet".into(), false, t);
+        let mut c = Collector::new(1.0, false);
+        c.start(1, "quiet".into(), false, 0, t);
         c.audio(1, 8000, &[1000; 8000], t);
-        c.start(2, "recent".into(), false, t);
+        c.start(2, "recent".into(), false, 0, t);
         c.audio(2, 8000, &[1000; 8000], t + Duration::from_secs(14));
         let out = c.flush_idle(t + Duration::from_secs(16), Duration::from_secs(15));
         assert_eq!(out.len(), 1);
@@ -377,7 +589,7 @@ mod tests {
     #[test]
     fn a_short_call_that_never_ends_is_released_as_nothing_to_play() {
         let t = Instant::now();
-        let mut c = Collector::new(1.0);
+        let mut c = Collector::new(1.0, false);
         c.audio(5, 8000, &[100; 400], t);
         let out = c.flush_idle(t + Duration::from_secs(20), Duration::from_secs(15));
         assert_eq!(out.len(), 1);
@@ -389,10 +601,10 @@ mod tests {
     #[test]
     fn priority_is_carried_to_the_finished_call() {
         let t = Instant::now();
-        let mut c = Collector::new(1.0);
-        c.start(1, "fire".into(), true, t);
+        let mut c = Collector::new(1.0, false);
+        c.start(1, "fire".into(), true, 1, t);
         c.audio(1, 8000, &[1000; 8000], t);
-        c.start(2, "routine".into(), false, t);
+        c.start(2, "routine".into(), false, 2, t);
         c.audio(2, 8000, &[1000; 8000], t);
         assert!(c.end(1).unwrap().priority);
         assert!(!c.end(2).unwrap().priority);
@@ -478,5 +690,183 @@ mod tests {
         assert!(!g.allow(t + Duration::from_secs(3)));
         assert!(g.allow(t + Duration::from_secs(4)));
         assert!(!g.allow(t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_quiet_call_is_raised_and_a_loud_one_turned_down() {
+        // Peaks at 0.05: raised to about the target.
+        let quiet: Vec<f32> = (0..8000).map(|i| if i % 2 == 0 { 0.05 } else { -0.05 }).collect();
+        let g = leveling_gain(&quiet);
+        assert!((g * 0.05 - LEVEL_TARGET).abs() < 1e-4, "{g}");
+        // Peaks at 0.9: turned down.
+        let loud: Vec<f32> = (0..8000).map(|i| if i % 2 == 0 { 0.9 } else { -0.9 }).collect();
+        assert!(leveling_gain(&loud) < 0.5);
+        // Nearly silent: the boost is capped, so hiss isn't turned into noise.
+        let hiss: Vec<f32> = vec![0.005; 8000];
+        assert_eq!(leveling_gain(&hiss), LEVEL_MAX_BOOST);
+        // Below the floor, or empty: left alone.
+        assert_eq!(leveling_gain(&vec![0.0005; 8000]), 1.0);
+        assert_eq!(leveling_gain(&[]), 1.0);
+        // Never turned down past the minimum.
+        assert_eq!(leveling_gain(&vec![1.0; 8000]), LEVEL_TARGET.max(LEVEL_MIN_GAIN));
+    }
+
+    #[test]
+    fn one_click_does_not_set_the_level() {
+        let mut s = vec![0.05f32; 8000];
+        s[100] = 0.95;
+        // A single loud sample is well past the 99.5th percentile, so the call is still raised.
+        assert!(leveling_gain(&s) > 5.0);
+    }
+
+    #[test]
+    fn a_collector_with_levelling_raises_a_quiet_call() {
+        let t = Instant::now();
+        let mut c = Collector::new(1.0, true);
+        c.audio(1, 8000, &[1638; 8000], t); // about 0.05 of full scale
+        let f = c.end(1).unwrap();
+        assert!((f.samples[0] - LEVEL_TARGET).abs() < 0.01, "{}", f.samples[0]);
+        // Volume applies on top of the levelling.
+        let mut c = Collector::new(0.5, true);
+        c.audio(1, 8000, &[1638; 8000], t);
+        assert!((c.end(1).unwrap().samples[0] - LEVEL_TARGET / 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_soft_limit_eases_instead_of_cutting() {
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert_eq!(soft_limit(-0.8), -0.8);
+        for x in [0.85f32, 1.0, 3.0, 50.0] {
+            let y = soft_limit(x);
+            assert!(y > 0.8 && y <= 1.0, "{x} -> {y}");
+            assert_eq!(soft_limit(-x), -y);
+        }
+        // Louder in means louder out, all the way up to the limit.
+        assert!(soft_limit(0.9) < soft_limit(1.2));
+    }
+
+    #[test]
+    fn hold_lengths() {
+        assert_eq!(hold_length(None, 30), Duration::from_secs(1800));
+        assert_eq!(hold_length(Some(5), 30), Duration::from_secs(300));
+        assert_eq!(hold_length(Some(0), 30), Duration::from_secs(60));
+        assert_eq!(hold_length(Some(-4), 30), Duration::from_secs(60));
+        assert_eq!(hold_length(Some(100_000), 30), Duration::from_secs(u64::from(MAX_HOLD_MINUTES) * 60));
+        assert_eq!(hold_length(None, 100_000), Duration::from_secs(u64::from(MAX_HOLD_MINUTES) * 60));
+    }
+
+    #[test]
+    fn role_ids() {
+        assert_eq!(parse_role_ids("").unwrap(), Vec::<u64>::new());
+        assert_eq!(parse_role_ids("123456789012345678, 223456789012345678").unwrap(), vec![123456789012345678, 223456789012345678]);
+        assert_eq!(parse_role_ids("<@&123456789012345678>;223456789012345678").unwrap(), vec![123456789012345678, 223456789012345678]);
+        assert!(parse_role_ids("dispatchers").unwrap_err().contains("isn't a role ID"));
+        assert!(parse_role_ids("12345").is_err());
+        assert!(parse_role_ids("0000000000000000").is_err());
+    }
+
+    #[test]
+    fn who_may_hold() {
+        let allowed = [111_111_111_111_111_111u64];
+        assert!(may_hold(true, &[], &[]), "a server manager always may");
+        assert!(!may_hold(false, &[5], &[]), "with no roles listed, only managers");
+        assert!(!may_hold(false, &[], &allowed));
+        assert!(!may_hold(false, &[222_222_222_222_222_222], &allowed));
+        assert!(may_hold(false, &[222_222_222_222_222_222, 111_111_111_111_111_111], &allowed));
+    }
+
+    #[test]
+    fn a_hold_blocks_other_talkgroups_until_its_time_is_up() {
+        let t = Instant::now();
+        let mut h = HoldState::default();
+        assert_eq!(h.check(8240, t), HoldCheck::Free);
+        let hold = h.start(8240, "Fire dispatch".into(), "Sam".into(), t, Duration::from_secs(600));
+        assert_eq!(h.check(8240, t), HoldCheck::Held);
+        assert_eq!(h.check(4272, t), HoldCheck::Blocked(8240));
+        assert_eq!(h.active(t).unwrap().by, "Sam");
+        // Time is up: calls play again, even before the timer has announced it.
+        let later = t + Duration::from_secs(601);
+        assert_eq!(h.check(4272, later), HoldCheck::Free);
+        assert!(h.active(later).is_none());
+        // The timer then ends it, once.
+        assert_eq!(h.expire(hold.id, later).map(|x| x.talkgroup), Some(8240));
+        assert!(h.expire(hold.id, later).is_none());
+    }
+
+    #[test]
+    fn an_old_timer_cannot_end_a_newer_hold() {
+        let t = Instant::now();
+        let mut h = HoldState::default();
+        let first = h.start(1, "a".into(), "x".into(), t, Duration::from_secs(60));
+        let second = h.start(2, "b".into(), "y".into(), t, Duration::from_secs(3600));
+        assert_ne!(first.id, second.id);
+        // The first hold's timer goes off: the second hold stays.
+        assert!(h.expire(first.id, t + Duration::from_secs(61)).is_none());
+        assert_eq!(h.check(2, t + Duration::from_secs(61)), HoldCheck::Held);
+        // Not due yet: the timer of the second hold changes nothing.
+        assert!(h.expire(second.id, t + Duration::from_secs(10)).is_none());
+    }
+
+    #[test]
+    fn a_hold_can_be_released_by_hand() {
+        let t = Instant::now();
+        let mut h = HoldState::default();
+        assert!(h.release(t).is_none());
+        let hold = h.start(8240, "Fire dispatch".into(), "Sam".into(), t, Duration::from_secs(600));
+        assert_eq!(h.release(t).map(|x| x.talkgroup), Some(8240));
+        assert_eq!(h.check(4272, t), HoldCheck::Free);
+        // Its timer goes off later and finds nothing to announce.
+        assert!(h.expire(hold.id, t + Duration::from_secs(601)).is_none());
+        // A hold whose time was already up isn't "released": there was nothing in force.
+        let old = h.start(1, "a".into(), "x".into(), t, Duration::from_secs(60));
+        assert!(h.release(t + Duration::from_secs(61)).is_none());
+        assert!(h.expire(old.id, t + Duration::from_secs(61)).is_none());
+    }
+
+    #[test]
+    fn recent_talkgroups_are_suggested() {
+        let mut r = Recent::new(3);
+        r.note(4272, "Pueblo PD Dispatch");
+        r.note(8240, "Fire Dispatch");
+        r.note(4273, "Pueblo PD Tac");
+        // Newest first.
+        assert_eq!(r.find("", 10).iter().map(|x| x.0).collect::<Vec<_>>(), vec![4273, 8240, 4272]);
+        // By the start of the number, or part of the name, in any case.
+        assert_eq!(r.find("82", 10).iter().map(|x| x.0).collect::<Vec<_>>(), vec![8240]);
+        assert_eq!(r.find("PUEBLO", 10).iter().map(|x| x.0).collect::<Vec<_>>(), vec![4273, 4272]);
+        assert_eq!(r.find("pd", 1).len(), 1);
+        // Heard again: moved to the front, not listed twice.
+        r.note(4272, "Pueblo PD Dispatch");
+        assert_eq!(r.find("", 10).iter().map(|x| x.0).collect::<Vec<_>>(), vec![4272, 4273, 8240]);
+        // The oldest is forgotten past the limit.
+        r.note(9999, "New");
+        assert_eq!(r.find("", 10).len(), 3);
+        assert!(r.label_of(8240).is_none());
+        assert_eq!(r.label_of(9999), Some("New"));
+    }
+
+    #[test]
+    fn suggestions_fit_discords_list() {
+        assert_eq!(choice_name(8240, "Fire Dispatch"), "8240 · Fire Dispatch");
+        assert_eq!(choice_name(8240, "pubdtrs 8240"), "pubdtrs 8240");
+        assert_eq!(choice_name(1, &"x".repeat(300)).chars().count(), 100);
+    }
+
+    #[test]
+    fn what_was_typed_names_a_talkgroup() {
+        let mut r = Recent::new(10);
+        r.note(8240, "Fire Dispatch");
+        r.note(4272, "Pueblo PD Dispatch");
+        r.note(4273, "Pueblo PD Tac");
+        assert_eq!(parse_hold_target("8240", &r), Ok(8240));
+        assert_eq!(parse_hold_target("  9001 ", &r), Ok(9001), "a number needn't have been heard");
+        assert_eq!(parse_hold_target("8240 · Fire Dispatch", &r), Ok(8240));
+        assert_eq!(parse_hold_target("4272 Pueblo PD Dispatch", &r), Ok(4272));
+        assert_eq!(parse_hold_target("fire dispatch", &r), Ok(8240));
+        assert!(parse_hold_target("pueblo", &r).unwrap_err().contains("More than one"));
+        assert!(parse_hold_target("nothing like it", &r).unwrap_err().contains("heard lately"));
+        assert!(parse_hold_target("", &r).is_err());
+        assert!(parse_hold_target("0", &r).is_err());
+        assert!(parse_hold_target("-5", &r).is_err());
     }
 }

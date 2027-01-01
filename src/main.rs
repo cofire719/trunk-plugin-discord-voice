@@ -63,9 +63,15 @@ struct StreamConfig {
     channel_id: String,
     /// Volume, percent
     ///
-    /// 100 is as recorded. Raise it if the calls are quiet in Discord. Loud calls are held at the limit rather than distorted.
+    /// 100 is the loudness that "Even out the loudness" (below) aims for, or as recorded if that is off. Loud moments are eased
+    /// towards the limit rather than cut off. Up to 400.
     #[schemars(range(min = 10, max = 400))]
     volume: u32,
+    /// Even out the loudness
+    ///
+    /// On: each call is brought to about the same loudness before the volume applies, so quiet calls aren't lost and loud ones don't
+    /// jump out. Radio audio is often quiet as recorded. If you raised Volume to make up for that, lower it back towards 100.
+    level_calls: bool,
     /// Max wait, seconds
     ///
     /// Calls play one at a time, after they end. One that has waited longer than this for its turn is dropped rather than played late.
@@ -84,6 +90,22 @@ struct StreamConfig {
     ///
     /// On: while a call plays, the bot's status in Discord says "Playing" and the talkgroup's name.
     show_playing: bool,
+    /// Let people in Discord hold a talkgroup
+    ///
+    /// On: the bot adds three commands to the server. /hold plays only one talkgroup for a while (it ends by itself), /release goes back to
+    /// every call, and /held shows what is held. The bot must have been invited with the "applications.commands" scope (see the README);
+    /// if it wasn't, the log says so and calls play as usual.
+    hold_commands: bool,
+    /// Who can hold
+    ///
+    /// Role IDs, separated by commas. People with one of these roles can use /hold and /release, and so can anyone who can manage
+    /// the server. Empty: only people who can manage the server.
+    hold_roles: String,
+    /// Hold length, minutes
+    ///
+    /// How long /hold lasts when nobody says. It ends by itself, or sooner with /release. Up to 240.
+    #[schemars(range(min = 1, max = 240))]
+    hold_minutes: u32,
 }
 
 impl Default for StreamConfig {
@@ -96,10 +118,14 @@ impl Default for StreamConfig {
             bot_token: String::new(),
             channel_id: String::new(),
             volume: 100,
+            level_calls: true,
             max_wait_s: 30,
             priority_talkgroups: String::new(),
             only_when_listening: true,
             show_playing: true,
+            hold_commands: false,
+            hold_roles: String::new(),
+            hold_minutes: 30,
         }
     }
 }
@@ -158,6 +184,7 @@ fn plan(c: &Config, systems: &[String]) -> Result<Plan, String> {
         }
         let filter = s.talkgroups.filter_for(&name)?;
         let priority = logic::parse_talkgroups(&s.priority_talkgroups).map_err(|e| format!("{name}: priority talkgroups: {e}."))?;
+        let hold_roles = logic::parse_role_ids(&s.hold_roles).map_err(|e| format!("{name}: who can hold: {e}."))?;
         streams.push(Planned {
             name,
             system: s.system.trim().to_string(),
@@ -170,6 +197,10 @@ fn plan(c: &Config, systems: &[String]) -> Result<Plan, String> {
                 max_wait: Duration::from_secs(u64::from(s.max_wait_s.clamp(1, 300))),
                 skip_empty: s.only_when_listening,
                 show_playing: s.show_playing,
+                level: s.level_calls,
+                commands: s.hold_commands,
+                hold_roles,
+                hold_minutes: s.hold_minutes.clamp(1, logic::MAX_HOLD_MINUTES),
             },
         });
     }
@@ -410,7 +441,7 @@ impl DiscordVoice {
         let mut stopped = Vec::new();
         for &s in &streams {
             let priority = self.routes[s].priority.contains(&talkgroup);
-            if !self.links[s].send(Cmd::Start { call, label: label.clone(), priority }) {
+            if !self.links[s].send(Cmd::Start { call, label: label.clone(), priority, talkgroup }) {
                 stopped.push(s);
             }
         }
