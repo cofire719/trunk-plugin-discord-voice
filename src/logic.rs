@@ -293,6 +293,15 @@ pub fn soft_limit(x: f32) -> f32 {
 /// The longest a hold can last, in minutes.
 pub const MAX_HOLD_MINUTES: u32 = 240;
 
+/// The longest a mute can last, in minutes (a day).
+pub const MAX_MUTE_MINUTES: u32 = 1440;
+
+/// How long a mute lasts: what was asked for, or the stream's setting, kept between 1 minute and the longest.
+pub fn mute_length(asked: Option<i64>, default_minutes: u32) -> Duration {
+    let minutes = asked.unwrap_or_else(|| i64::from(default_minutes)).clamp(1, i64::from(MAX_MUTE_MINUTES));
+    Duration::from_secs(minutes as u64 * 60)
+}
+
 /// How long a hold lasts: what was asked for, or the stream's setting, kept between 1 minute and the longest.
 pub fn hold_length(asked: Option<i64>, default_minutes: u32) -> Duration {
     let minutes = asked.unwrap_or_else(|| i64::from(default_minutes)).clamp(1, i64::from(MAX_HOLD_MINUTES));
@@ -337,6 +346,15 @@ fn shown(talkgroup: u32, label: &str, bold: bool) -> String {
     }
 }
 
+/// "No calls", "1 call" or "12 calls".
+pub fn calls_phrase(n: u32) -> String {
+    match n {
+        0 => "No calls".to_string(),
+        1 => "1 call".to_string(),
+        n => format!("{n} calls"),
+    }
+}
+
 /// Talkgroups held: only their calls play, until the time is up.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hold {
@@ -378,11 +396,7 @@ impl Hold {
 
     /// "No calls", "1 call" or "12 calls": how many were skipped.
     pub fn skipped_phrase(&self) -> String {
-        match self.skipped {
-            0 => "No calls".to_string(),
-            1 => "1 call".to_string(),
-            n => format!("{n} calls"),
-        }
+        calls_phrase(self.skipped)
     }
 
     /// What the bot's status says while the hold lasts (Discord allows 128 characters).
@@ -460,6 +474,138 @@ impl HoldState {
     }
 }
 
+/// The most talkgroups that can be muted at once.
+pub const MAX_MUTED: usize = 25;
+
+/// A talkgroup muted: its calls are skipped until the time is up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mute {
+    pub talkgroup: u32,
+    pub label: String,
+    /// Who asked for it.
+    pub by: String,
+    pub until: Instant,
+    /// Calls that were skipped while it lasted.
+    pub skipped: u32,
+}
+
+impl Mute {
+    /// "Fire Tac (8241)", with the name in bold if asked.
+    pub fn name(&self, bold: bool) -> String {
+        shown(self.talkgroup, &self.label, bold)
+    }
+}
+
+/// The names of muted talkgroups, with commas between.
+pub fn mute_names(list: &[Mute], bold: bool) -> String {
+    list.iter().map(|m| m.name(bold)).collect::<Vec<_>>().join(", ")
+}
+
+/// How many calls the mutes skipped: "No calls", "5 calls", and with more than one talkgroup, the split ("5 calls (8241 3, 8242 2)").
+pub fn mute_summary(list: &[Mute]) -> String {
+    let total: u32 = list.iter().map(|m| m.skipped).sum();
+    if list.len() < 2 || total == 0 {
+        return calls_phrase(total);
+    }
+    let parts = list.iter().map(|m| format!("{} {}", m.talkgroup, m.skipped)).collect::<Vec<_>>().join(", ");
+    format!("{} ({parts})", calls_phrase(total))
+}
+
+/// The talkgroups muted on a stream.
+#[derive(Default)]
+pub struct MuteState {
+    items: Vec<Mute>,
+}
+
+impl MuteState {
+    /// Mutes talkgroups, each until `now + len`. One that is already muted starts over and keeps its count. Nothing changes if that
+    /// would make more than `MAX_MUTED` muted at once.
+    pub fn start(&mut self, talkgroups: Vec<(u32, String)>, by: &str, now: Instant, len: Duration) -> Result<Vec<Mute>, String> {
+        let fresh = talkgroups.iter().filter(|(n, _)| !self.is_muted(*n, now)).count();
+        let now_muted = self.active(now).len();
+        if now_muted + fresh > MAX_MUTED {
+            return Err(format!("At most {MAX_MUTED} talkgroups can be muted at once, and {now_muted} already are. Use /unmute first"));
+        }
+        let mut out = Vec::new();
+        for (n, label) in talkgroups {
+            let until = now + len;
+            match self.items.iter_mut().find(|m| m.talkgroup == n) {
+                Some(m) => {
+                    if now >= m.until {
+                        m.skipped = 0;
+                    }
+                    m.label = label;
+                    m.by = by.to_string();
+                    m.until = until;
+                    out.push(m.clone());
+                }
+                None => {
+                    let m = Mute { talkgroup: n, label, by: by.to_string(), until, skipped: 0 };
+                    self.items.push(m.clone());
+                    out.push(m);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn is_muted(&self, talkgroup: u32, now: Instant) -> bool {
+        self.items.iter().any(|m| m.talkgroup == talkgroup && now < m.until)
+    }
+
+    /// The talkgroups muted now, in the order they were muted.
+    pub fn active(&self, now: Instant) -> Vec<Mute> {
+        self.items.iter().filter(|m| now < m.until).cloned().collect()
+    }
+
+    /// A call was skipped because its talkgroup is muted: counts it, and says why. None if it isn't muted.
+    pub fn skip(&mut self, talkgroup: u32, now: Instant) -> Option<String> {
+        let m = self.items.iter_mut().find(|m| m.talkgroup == talkgroup && now < m.until)?;
+        m.skipped += 1;
+        Some(format!("muted: talkgroup {talkgroup}"))
+    }
+
+    /// Ends the mute on these talkgroups by hand: the ones that were muted.
+    pub fn remove(&mut self, talkgroups: &[u32], now: Instant) -> Vec<Mute> {
+        let (gone, kept): (Vec<Mute>, Vec<Mute>) = std::mem::take(&mut self.items).into_iter().partition(|m| talkgroups.contains(&m.talkgroup));
+        self.items = kept;
+        gone.into_iter().filter(|m| now < m.until).collect()
+    }
+
+    /// Ends every mute by hand: the ones that were in force.
+    pub fn clear(&mut self, now: Instant) -> Vec<Mute> {
+        std::mem::take(&mut self.items).into_iter().filter(|m| now < m.until).collect()
+    }
+
+    /// Takes away the mutes whose time is up, and returns them. A timer may call this when a mute ran out.
+    pub fn expire_due(&mut self, now: Instant) -> Vec<Mute> {
+        let (gone, kept): (Vec<Mute>, Vec<Mute>) = std::mem::take(&mut self.items).into_iter().partition(|m| now >= m.until);
+        self.items = kept;
+        gone
+    }
+}
+
+/// What a hold and the mutes mean for a call.
+#[derive(Debug, PartialEq)]
+pub enum Screen {
+    /// Plays as usual.
+    Play,
+    /// On a held talkgroup: plays ahead of the rest, even if the talkgroup is muted.
+    Held,
+    /// Skipped, and why.
+    Skip(String),
+}
+
+/// Decides a call by its talkgroup. A hold comes first: it lets its talkgroups through, muted or not, and skips the others. With
+/// no hold, a muted talkgroup is skipped. The skipped call is counted where it was decided.
+pub fn screen(hold: &mut HoldState, mutes: &mut MuteState, talkgroup: u32, now: Instant) -> Screen {
+    match hold.check(talkgroup, now) {
+        HoldCheck::Held => Screen::Held,
+        HoldCheck::Blocked => hold.skip(now).map_or(Screen::Play, Screen::Skip),
+        HoldCheck::Free => mutes.skip(talkgroup, now).map_or(Screen::Play, Screen::Skip),
+    }
+}
+
 /// The talkgroups heard lately, newest first, for the command's suggestions.
 pub struct Recent {
     items: Vec<(u32, String)>,
@@ -534,7 +680,7 @@ pub fn parse_hold_targets(raw: &str, recent: &Recent) -> Result<Vec<u32>, String
         return Err("Type at least one talkgroup, such as 8240".to_string());
     }
     if out.len() > MAX_HELD {
-        return Err(format!("A hold can name up to {MAX_HELD} talkgroups, and that is {}", out.len()));
+        return Err(format!("You can name up to {MAX_HELD} talkgroups at a time, and that is {}", out.len()));
     }
     Ok(out)
 }
@@ -1115,5 +1261,143 @@ mod tests {
         let ten = (1..=10).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
         assert!(suggest_choices(&format!("{ten}, "), &r, 25).is_empty());
         assert!(suggest_choices("8240, ", &r, 25).iter().all(|(n, v)| n.chars().count() <= 100 && v.len() <= 100));
+    }
+    #[test]
+    fn mute_lengths() {
+        assert_eq!(mute_length(None, 60), Duration::from_secs(3600));
+        assert_eq!(mute_length(Some(5), 60), Duration::from_secs(300));
+        assert_eq!(mute_length(Some(0), 60), Duration::from_secs(60));
+        assert_eq!(mute_length(Some(100_000), 60), Duration::from_secs(u64::from(MAX_MUTE_MINUTES) * 60));
+        assert_eq!(mute_length(None, 100_000), Duration::from_secs(u64::from(MAX_MUTE_MINUTES) * 60));
+    }
+
+    #[test]
+    fn a_muted_talkgroup_is_skipped_until_its_time_is_up() {
+        let t = Instant::now();
+        let mut m = MuteState::default();
+        assert!(m.skip(4308, t).is_none());
+        let started = m.start(vec![tg(4308, "Noisy"), tg(4309, "Other")], "Sam", t, Duration::from_secs(600)).unwrap();
+        assert_eq!(started.len(), 2);
+        assert!(m.is_muted(4308, t) && m.is_muted(4309, t) && !m.is_muted(4272, t));
+        assert_eq!(m.skip(4308, t).as_deref(), Some("muted: talkgroup 4308"));
+        assert!(m.skip(4272, t).is_none(), "others play");
+        m.skip(4308, t);
+        // Time is up: the call plays again even before anything has removed the mute.
+        let later = t + Duration::from_secs(601);
+        assert!(!m.is_muted(4308, later));
+        assert!(m.skip(4308, later).is_none());
+        assert!(m.active(later).is_empty());
+        // The timer then takes them away, with their counts.
+        let gone = m.expire_due(later);
+        assert_eq!(gone.iter().map(|x| (x.talkgroup, x.skipped)).collect::<Vec<_>>(), vec![(4308, 2), (4309, 0)]);
+        assert!(m.expire_due(later).is_empty());
+    }
+
+    #[test]
+    fn muting_again_starts_over_and_keeps_the_count() {
+        let t = Instant::now();
+        let mut m = MuteState::default();
+        m.start(vec![tg(1, "a")], "Sam", t, Duration::from_secs(60)).unwrap();
+        m.skip(1, t);
+        m.skip(1, t);
+        let t2 = t + Duration::from_secs(30);
+        let again = m.start(vec![tg(1, "a2")], "Kim", t2, Duration::from_secs(600)).unwrap();
+        assert_eq!((again[0].skipped, again[0].by.as_str(), again[0].label.as_str()), (2, "Kim", "a2"));
+        // The first timer goes off: it is not yet due, so the mute stays.
+        assert!(m.expire_due(t + Duration::from_secs(61)).is_empty());
+        assert!(m.is_muted(1, t + Duration::from_secs(61)));
+        // One that had run out and was muted again starts at zero.
+        let t3 = t2 + Duration::from_secs(700);
+        let fresh = m.start(vec![tg(1, "a")], "Sam", t3, Duration::from_secs(60)).unwrap();
+        assert_eq!(fresh[0].skipped, 0);
+    }
+
+    #[test]
+    fn unmuting_takes_away_what_was_asked() {
+        let t = Instant::now();
+        let mut m = MuteState::default();
+        m.start(vec![tg(1, "a"), tg(2, "b"), tg(3, "c")], "Sam", t, Duration::from_secs(60)).unwrap();
+        m.skip(2, t);
+        let gone = m.remove(&[2, 99], t);
+        assert_eq!(gone.iter().map(|x| (x.talkgroup, x.skipped)).collect::<Vec<_>>(), vec![(2, 1)]);
+        assert!(!m.is_muted(2, t) && m.is_muted(1, t));
+        assert_eq!(m.clear(t).len(), 2);
+        assert!(m.active(t).is_empty());
+        assert!(m.clear(t).is_empty());
+        // Ones whose time was already up aren't reported as unmuted.
+        m.start(vec![tg(5, "e")], "Sam", t, Duration::from_secs(60)).unwrap();
+        assert!(m.remove(&[5], t + Duration::from_secs(61)).is_empty());
+    }
+
+    #[test]
+    fn only_so_many_can_be_muted() {
+        let t = Instant::now();
+        let mut m = MuteState::default();
+        let all: Vec<(u32, String)> = (1..=MAX_MUTED as u32).map(|n| tg(n, "x")).collect();
+        m.start(all, "Sam", t, Duration::from_secs(60)).unwrap();
+        let err = m.start(vec![tg(1000, "y")], "Sam", t, Duration::from_secs(60)).unwrap_err();
+        assert!(err.contains("25") && err.contains("/unmute"), "{err}");
+        assert!(!m.is_muted(1000, t), "nothing changed");
+        // One already muted can be muted again at the limit, and room opens as mutes run out.
+        assert!(m.start(vec![tg(1, "x")], "Kim", t, Duration::from_secs(120)).is_ok());
+        let later = t + Duration::from_secs(61);
+        assert_eq!(m.active(later).len(), 1, "only the one that was muted again is still in force");
+        assert!(m.start(vec![tg(1000, "y")], "Sam", later, Duration::from_secs(60)).is_ok());
+    }
+
+    #[test]
+    fn a_hold_comes_before_a_mute() {
+        let t = Instant::now();
+        let mut hold = HoldState::default();
+        let mut mutes = MuteState::default();
+        mutes.start(vec![tg(4308, "Noisy"), tg(4272, "Main")], "Sam", t, Duration::from_secs(600)).unwrap();
+        // No hold: muted talkgroups are skipped, and counted as mutes.
+        assert_eq!(screen(&mut hold, &mut mutes, 4308, t), Screen::Skip("muted: talkgroup 4308".into()));
+        assert_eq!(screen(&mut hold, &mut mutes, 9999, t), Screen::Play);
+        // A hold on a muted talkgroup lets it through; the mute stays for afterwards.
+        hold.start(vec![tg(4308, "Noisy")], "Sam".into(), t, Duration::from_secs(60));
+        assert_eq!(screen(&mut hold, &mut mutes, 4308, t), Screen::Held);
+        // Other talkgroups are skipped by the hold, and counted there, whether muted or not.
+        assert!(matches!(screen(&mut hold, &mut mutes, 4272, t), Screen::Skip(why) if why.starts_with("on hold")));
+        assert!(matches!(screen(&mut hold, &mut mutes, 9999, t), Screen::Skip(why) if why.starts_with("on hold")));
+        assert_eq!(hold.active(t).unwrap().skipped, 2);
+        assert_eq!(mutes.active(t).iter().map(|m| m.skipped).sum::<u32>(), 1, "only the first call was a mute's");
+        // The hold ends: the mute applies again.
+        let later = t + Duration::from_secs(61);
+        assert_eq!(screen(&mut hold, &mut mutes, 4308, later), Screen::Skip("muted: talkgroup 4308".into()));
+    }
+
+    #[test]
+    fn mutes_read_well_in_messages() {
+        let t = Instant::now();
+        let mut m = MuteState::default();
+        m.start(vec![tg(4308, "Noisy Tac"), tg(4309, "pubdtrs 4309")], "Sam", t, Duration::from_secs(60)).unwrap();
+        let list = m.active(t);
+        assert_eq!(mute_names(&list, false), "Noisy Tac (4308), pubdtrs 4309");
+        assert_eq!(mute_names(&list, true), "**Noisy Tac** (4308), **pubdtrs 4309**");
+        assert_eq!(mute_summary(&list), "No calls");
+        m.skip(4308, t);
+        assert_eq!(mute_summary(&m.active(t)), "1 call (4308 1, 4309 0)");
+        m.skip(4308, t);
+        m.skip(4309, t);
+        assert_eq!(mute_summary(&m.active(t)), "3 calls (4308 2, 4309 1)");
+        assert_eq!(mute_summary(&m.active(t)[..1]), "2 calls");
+    }
+
+    #[test]
+    fn unmuting_can_pick_from_what_is_muted() {
+        // The list under /unmute is built from the muted talkgroups, and reads the same as the one under /hold.
+        let t = Instant::now();
+        let mut m = MuteState::default();
+        m.start(vec![tg(4308, "Noisy Tac"), tg(4309, "Bad Repeater"), tg(4310, "Other")], "Sam", t, Duration::from_secs(60)).unwrap();
+        let mut r = Recent::new(MAX_MUTED);
+        for x in m.active(t).iter().rev() {
+            r.note(x.talkgroup, &x.label);
+        }
+        let all = suggest_choices("", &r, 25);
+        assert_eq!(all.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec!["4308", "4309", "4310"]);
+        let next = suggest_choices("4308, bad", &r, 25);
+        assert_eq!(next.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec!["4308,4309"]);
+        assert_eq!(parse_hold_targets("4308, bad repeater", &r), Ok(vec![4308, 4309]));
     }
 }

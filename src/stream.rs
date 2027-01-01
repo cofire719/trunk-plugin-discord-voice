@@ -28,8 +28,8 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::logic::{
-    hold_length, may_hold, parse_hold_targets, suggest_choices, Collector, Finished, Gate, Hold, HoldCheck, HoldState, Listeners, PlayQueue, Recent,
-    MAX_HOLD_MINUTES,
+    calls_phrase, hold_length, may_hold, mute_length, mute_names, mute_summary, parse_hold_targets, screen, suggest_choices, Collector, Finished, Gate, Hold,
+    HoldState, Listeners, Mute, MuteState, PlayQueue, Recent, Screen, MAX_HOLD_MINUTES, MAX_MUTED, MAX_MUTE_MINUTES,
 };
 
 /// Calls waiting to play: the oldest are dropped past this many.
@@ -64,10 +64,14 @@ pub struct StreamConfig {
     pub level: bool,
     /// The bot adds /hold, /release and /held to the server.
     pub commands: bool,
-    /// Roles (besides server managers) that may use /hold and /release.
+    /// Roles (besides server managers) that may use /hold, /release, /mute and /unmute.
     pub hold_roles: Vec<u64>,
     /// How long /hold lasts when it isn't told.
     pub hold_minutes: u32,
+    /// The bot adds /mute, /unmute and /muted to the server.
+    pub mute_commands: bool,
+    /// How long /mute lasts when it isn't told.
+    pub mute_minutes: u32,
 }
 
 /// What the plugin tells a stream.
@@ -168,8 +172,10 @@ struct Shared {
     me: AtomicU64,
     /// The server the voice channel is in, once known.
     guild: Mutex<Option<GuildId>>,
-    /// The talkgroup held, if one is.
+    /// The talkgroups held, if some are.
     hold: Mutex<HoldState>,
+    /// The talkgroups muted.
+    mutes: Mutex<MuteState>,
     /// The talkgroups heard lately, for the command's suggestions.
     recent: Mutex<Recent>,
 }
@@ -183,6 +189,7 @@ impl Shared {
             me: AtomicU64::new(0),
             guild: Mutex::new(None),
             hold: Mutex::new(HoldState::default()),
+            mutes: Mutex::new(MuteState::default()),
             recent: Mutex::new(Recent::new(RECENT_LIMIT)),
         }
     }
@@ -204,6 +211,13 @@ impl Shared {
         }
     }
 
+    /// What the hold and the mutes mean for a call on this talkgroup (the hold's lock is taken before the mutes', always).
+    fn screen(&self, talkgroup: u32) -> Screen {
+        let mut hold = self.hold.lock().unwrap();
+        let mut mutes = self.mutes.lock().unwrap();
+        screen(&mut hold, &mut mutes, talkgroup, Instant::now())
+    }
+
     /// Someone is listening, or it isn't known yet.
     fn anyone(&self) -> bool {
         self.listeners.lock().unwrap().anyone()
@@ -214,22 +228,14 @@ const NOBODY: &str = "nobody was in the voice channel";
 
 /// Queues a whole call, and reports the one that was pushed out if the queue was full.
 fn enqueue(shared: &Shared, report: &Report, skip_empty: bool, mut f: Finished) {
-    // A held talkgroup plays ahead of the rest; any other is skipped while the hold lasts.
-    let skipped = {
-        let mut hold = shared.hold.lock().unwrap();
-        let now = Instant::now();
-        match hold.check(f.talkgroup, now) {
-            HoldCheck::Blocked => hold.skip(now),
-            HoldCheck::Held => {
-                f.priority = true;
-                None
-            }
-            HoldCheck::Free => None,
+    // A held talkgroup plays ahead of the rest; any other is skipped while the hold lasts. With no hold, a muted talkgroup is skipped.
+    match shared.screen(f.talkgroup) {
+        Screen::Skip(why) => {
+            report(Event::Skipped { call: f.call, why });
+            return;
         }
-    };
-    if let Some(why) = skipped {
-        report(Event::Skipped { call: f.call, why });
-        return;
+        Screen::Held => f.priority = true,
+        Screen::Play => {}
     }
     if skip_empty && !shared.anyone() {
         report(Event::Skipped { call: f.call, why: NOBODY.into() });
@@ -405,7 +411,7 @@ impl EventHandler for Handler {
 
     /// Someone used one of the slash commands, or is typing a talkgroup for /hold.
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        if !self.cfg.commands {
+        if !self.cfg.commands && !self.cfg.mute_commands {
             return;
         }
         match interaction {
@@ -424,10 +430,70 @@ impl EventHandler for Handler {
 }
 
 /// The slash commands, by name.
-const COMMAND_NAMES: [&str; 3] = ["hold", "release", "held"];
+const COMMAND_NAMES: [&str; 6] = ["hold", "release", "held", "mute", "unmute", "muted"];
+
+/// The commands that are switched on, by name.
+fn command_names(hold: bool, mute: bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if hold {
+        out.extend(&COMMAND_NAMES[..3]);
+    }
+    if mute {
+        out.extend(&COMMAND_NAMES[3..]);
+    }
+    out
+}
+
+/// "/hold, /release and /held".
+fn slash_list(names: &[&str]) -> String {
+    let all: Vec<String> = names.iter().map(|n| format!("/{n}")).collect();
+    match all.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
+}
 
 /// What the bot adds to the server.
-fn commands() -> Vec<CreateCommand> {
+fn commands(hold: bool, mute: bool) -> Vec<CreateCommand> {
+    let mut list = Vec::new();
+    if hold {
+        list.extend(hold_commands());
+    }
+    if mute {
+        list.extend(mute_commands());
+    }
+    list
+}
+
+fn mute_commands() -> Vec<CreateCommand> {
+    vec![
+        CreateCommand::new("mute")
+            .description("Skip the chosen talkgroups for a while")
+            .dm_permission(false)
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "talkgroup",
+                    "One or more talkgroups, with commas between (numbers, or pick from the list)",
+                )
+                .required(true)
+                .set_autocomplete(true),
+            )
+            .add_option(
+                CreateCommandOption::new(CommandOptionType::Integer, "minutes", "How long to mute them (it ends by itself)")
+                    .min_int_value(1)
+                    .max_int_value(u64::from(MAX_MUTE_MINUTES)),
+            ),
+        CreateCommand::new("unmute").description("Play muted talkgroups again").dm_permission(false).add_option(
+            CreateCommandOption::new(CommandOptionType::String, "talkgroup", "Talkgroups to unmute, with commas between (leave empty for all)")
+                .set_autocomplete(true),
+        ),
+        CreateCommand::new("muted").description("Show which talkgroups are muted").dm_permission(false),
+    ]
+}
+
+fn hold_commands() -> Vec<CreateCommand> {
     vec![
         CreateCommand::new("hold")
             .description("Play only the chosen talkgroups for a while")
@@ -466,11 +532,13 @@ async fn reply(ctx: &Context, cmd: &CommandInteraction, text: String, everyone: 
 impl Handler {
     /// Adds the commands to the server (or takes them away, if they're switched off).
     async fn setup_commands(&self, ctx: &Context, guild: GuildId) {
-        if self.cfg.commands {
-            match guild.set_commands(&ctx.http, commands()).await {
-                Ok(_) => (self.report)(Event::Info("the commands /hold, /release and /held are ready in the server".into())),
+        let names = command_names(self.cfg.commands, self.cfg.mute_commands);
+        if !names.is_empty() {
+            let list = slash_list(&names);
+            match guild.set_commands(&ctx.http, commands(self.cfg.commands, self.cfg.mute_commands)).await {
+                Ok(_) => (self.report)(Event::Info(format!("the commands {list} are ready in the server"))),
                 Err(e) => (self.report)(Event::Info(format!(
-                    "couldn't add the commands /hold, /release and /held ({e}). Invite the bot again with the applications.commands scope \
+                    "couldn't add the commands {list} ({e}). Invite the bot again with the applications.commands scope \
                      (see the plugin's README). Calls play as usual meanwhile"
                 ))),
             }
@@ -482,10 +550,16 @@ impl Handler {
         }
     }
 
-    /// The talkgroups heard lately, as the list under /hold.
+    /// The talkgroups heard lately, as the list under /hold and /mute; under /unmute, the ones that are muted.
     async fn suggest(&self, ctx: &Context, cmd: &CommandInteraction) {
         let typed = cmd.data.autocomplete().map(|a| a.value.to_string()).unwrap_or_default();
-        let found = {
+        let found = if cmd.data.name == "unmute" {
+            let mut muted = Recent::new(MAX_MUTED);
+            for m in self.shared.mutes.lock().unwrap().active(Instant::now()).iter().rev() {
+                muted.note(m.talkgroup, &m.label);
+            }
+            suggest_choices(&typed, &muted, SUGGESTIONS)
+        } else {
             let recent = self.shared.recent.lock().unwrap();
             suggest_choices(&typed, &recent, SUGGESTIONS)
         };
@@ -498,6 +572,33 @@ impl Handler {
 
     async fn command(&self, ctx: &Context, cmd: &CommandInteraction) {
         let who = cmd.member.as_ref().map_or_else(|| cmd.user.name.clone(), |m| m.display_name().to_string());
+        let name = cmd.data.name.as_str();
+        let (is_hold, is_mute) = (["hold", "release", "held"].contains(&name), ["mute", "unmute", "muted"].contains(&name));
+        if (is_hold && !self.cfg.commands) || (is_mute && !self.cfg.mute_commands) {
+            return reply(ctx, cmd, "That command is switched off in the plugin's settings.".into(), false).await;
+        }
+        if name == "muted" {
+            let now = Instant::now();
+            let list = self.shared.mutes.lock().unwrap().active(now);
+            let text = if list.is_empty() {
+                "Nothing is muted: every call plays.".to_string()
+            } else {
+                let lines: Vec<String> = list
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{}, asked by {}, until {}: {} skipped so far",
+                            m.name(true),
+                            m.by,
+                            clock(m.until.saturating_duration_since(now)),
+                            calls_phrase(m.skipped).to_lowercase()
+                        )
+                    })
+                    .collect();
+                format!("Muted:\n{}", lines.join("\n"))
+            };
+            return reply(ctx, cmd, text, false).await;
+        }
         if cmd.data.name == "held" {
             let now = Instant::now();
             let text = match self.shared.hold.lock().unwrap().active(now) {
@@ -526,6 +627,8 @@ impl Handler {
         }
         match cmd.data.name.as_str() {
             "hold" => self.hold(ctx, cmd, who).await,
+            "mute" => self.mute(ctx, cmd, who).await,
+            "unmute" => self.unmute(ctx, cmd, who).await,
             "release" => {
                 let released = self.shared.hold.lock().unwrap().release(Instant::now());
                 let text = match released {
@@ -597,6 +700,93 @@ impl Handler {
     }
 }
 
+impl Handler {
+    async fn mute(&self, ctx: &Context, cmd: &CommandInteraction, who: String) {
+        let mut typed = String::new();
+        let mut minutes = None;
+        for o in cmd.data.options() {
+            match (o.name, o.value) {
+                ("talkgroup", ResolvedValue::String(s)) => typed = s.to_string(),
+                ("minutes", ResolvedValue::Integer(m)) => minutes = Some(m),
+                _ => {}
+            }
+        }
+        let parsed = {
+            let recent = self.shared.recent.lock().unwrap();
+            parse_hold_targets(&typed, &recent)
+                .map(|list| list.into_iter().map(|tg| (tg, recent.label_of(tg).map_or_else(|| format!("talkgroup {tg}"), str::to_string))).collect::<Vec<_>>())
+        };
+        let targets = match parsed {
+            Ok(x) => x,
+            Err(e) => return reply(ctx, cmd, format!("{e}."), false).await,
+        };
+        let len = mute_length(minutes, self.cfg.mute_minutes);
+        let started = self.shared.mutes.lock().unwrap().start(targets, &who, Instant::now(), len);
+        let list = match started {
+            Ok(list) => list,
+            Err(e) => return reply(ctx, cmd, format!("{e}."), false).await,
+        };
+        (self.report)(Event::Info(format!("{who} muted {} for {} min", mute_names(&list, false), len.as_secs() / 60)));
+        // When the time is up, say so in the voice channel's chat (if the bot may write there).
+        let (shared, report, http, channel) = (self.shared.clone(), self.report.clone(), ctx.http.clone(), ChannelId::new(self.cfg.channel));
+        tokio::spawn(async move {
+            tokio::time::sleep(len).await;
+            let ended = shared.mutes.lock().unwrap().expire_due(Instant::now());
+            if !ended.is_empty() {
+                report(Event::Info(ended_mute_line(&ended, "ran out")));
+                let _ = channel
+                    .say(
+                        &http,
+                        format!(
+                            "The mute on {} ran out. {} skipped while it lasted. Those talkgroups play again.",
+                            mute_names(&ended, true),
+                            mute_summary(&ended)
+                        ),
+                    )
+                    .await;
+            }
+        });
+        let text = format!(
+            "{who} muted {} for {} min. Their calls are skipped until {}, or until someone uses /unmute.",
+            mute_names(&list, true),
+            len.as_secs() / 60,
+            clock(len)
+        );
+        reply(ctx, cmd, text, true).await;
+    }
+
+    async fn unmute(&self, ctx: &Context, cmd: &CommandInteraction, who: String) {
+        let typed = cmd.data.options().into_iter().find_map(|o| match (o.name, o.value) {
+            ("talkgroup", ResolvedValue::String(s)) => Some(s.to_string()),
+            _ => None,
+        });
+        let now = Instant::now();
+        let ended = if typed.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            self.shared.mutes.lock().unwrap().clear(now)
+        } else {
+            let mut muted = Recent::new(MAX_MUTED);
+            for m in self.shared.mutes.lock().unwrap().active(now).iter().rev() {
+                muted.note(m.talkgroup, &m.label);
+            }
+            match parse_hold_targets(typed.as_deref().unwrap_or_default(), &muted) {
+                Ok(list) => self.shared.mutes.lock().unwrap().remove(&list, now),
+                Err(e) => return reply(ctx, cmd, format!("{e}."), false).await,
+            }
+        };
+        if ended.is_empty() {
+            return reply(ctx, cmd, "None of those were muted.".into(), false).await;
+        }
+        (self.report)(Event::Info(ended_mute_line(&ended, &format!("ended by {who}"))));
+        let text = format!("{who} unmuted {}. {} skipped while they were muted. Their calls play again.", mute_names(&ended, true), mute_summary(&ended));
+        reply(ctx, cmd, text, true).await;
+    }
+}
+
+/// The log line for mutes that ended: what was muted, how it ended, and how many calls it skipped.
+fn ended_mute_line(list: &[Mute], how: &str) -> String {
+    format!("mute on {} {how}: {} skipped", mute_names(list, false), mute_summary(list).to_lowercase())
+}
+
 /// In the voice channel, or why not.
 async fn ensure_joined(manager: &Arc<Songbird>, guild: GuildId, channel: ChannelId) -> Result<(), String> {
     if let Some(call) = manager.get(guild) {
@@ -661,17 +851,8 @@ async fn play(ctx: Context, manager: Arc<Songbird>, guild: GuildId, channel: Cha
         } else {
             shared.next().await
         };
-        // A hold may have started while the call waited.
-        let skipped = {
-            let mut hold = shared.hold.lock().unwrap();
-            let now = Instant::now();
-            if hold.check(call.talkgroup, now) == HoldCheck::Blocked {
-                hold.skip(now)
-            } else {
-                None
-            }
-        };
-        if let Some(why) = skipped {
+        // A hold or a mute may have started while the call waited.
+        if let Screen::Skip(why) = shared.screen(call.talkgroup) {
             report(Event::Skipped { call: call.call, why });
             continue;
         }
@@ -715,7 +896,7 @@ mod tests {
     /// Discord rejects a command list that breaks its limits, and the bot would then have no commands: check them here.
     #[test]
     fn the_commands_meet_discords_limits() {
-        let list = serde_json::to_value(commands()).unwrap();
+        let list = serde_json::to_value(commands(true, true)).unwrap();
         let list = list.as_array().unwrap();
         assert_eq!(list.iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), COMMAND_NAMES);
         for c in list {
@@ -729,6 +910,23 @@ mod tests {
                 assert!(o["description"].as_str().unwrap().chars().count() <= 100);
             }
         }
+        assert_eq!(command_names(true, false), ["hold", "release", "held"]);
+        assert_eq!(command_names(false, true), ["mute", "unmute", "muted"]);
+        assert!(command_names(false, false).is_empty());
+        assert_eq!(serde_json::to_value(commands(true, false)).unwrap().as_array().unwrap().len(), 3);
+        assert_eq!(serde_json::to_value(commands(false, true)).unwrap().as_array().unwrap().len(), 3);
+        assert_eq!(slash_list(&command_names(true, false)), "/hold, /release and /held");
+        assert_eq!(slash_list(&["hold"]), "/hold");
+        let mute = &list[3];
+        assert_eq!(mute["name"], "mute");
+        let mo = mute["options"].as_array().unwrap();
+        assert_eq!((mo[0]["name"].as_str(), mo[0]["required"].as_bool(), mo[0]["autocomplete"].as_bool()), (Some("talkgroup"), Some(true), Some(true)));
+        assert_eq!((mo[1]["name"].as_str(), mo[1]["max_value"].as_u64()), (Some("minutes"), Some(u64::from(MAX_MUTE_MINUTES))));
+        let unmute = &list[4];
+        let uo = unmute["options"].as_array().unwrap();
+        assert_eq!(uo.len(), 1);
+        assert_ne!(uo[0]["required"], true, "no talkgroup means all of them");
+        assert_eq!(uo[0]["autocomplete"], true);
         let hold = &list[0];
         let options = hold["options"].as_array().unwrap();
         assert_eq!(options.len(), 2);

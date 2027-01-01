@@ -97,16 +97,28 @@ struct StreamConfig {
     /// every call, and /held shows what is held, and how many calls it has skipped. The bot must have been invited with the "applications.commands" scope (see the README);
     /// if it wasn't, the log says so and calls play as usual.
     hold_commands: bool,
-    /// Who can hold
+    /// Who can hold or mute
     ///
-    /// Role IDs, separated by commas. People with one of these roles can use /hold and /release, and so can anyone who can manage
-    /// the server. Empty: only people who can manage the server.
+    /// Role IDs, separated by commas. People with one of these roles can use /hold, /release, /mute and /unmute, and so can anyone who
+    /// can manage the server. Empty: only people who can manage the server.
     hold_roles: String,
     /// Hold length, minutes
     ///
     /// How long /hold lasts when nobody says. It ends by itself, or sooner with /release. Up to 240.
     #[schemars(range(min = 1, max = 240))]
     hold_minutes: u32,
+    /// Let people in Discord mute talkgroups
+    ///
+    /// On: the bot adds three commands to the server. /mute skips the talkgroups you name, one or up to 10, for a while (it ends by itself),
+    /// /unmute plays them again (with no talkgroup, all of them), and /muted shows what is muted, and how many calls it has skipped. Use it for a
+    /// talkgroup that talks too much or has interference. A /hold comes first: a held talkgroup plays even if it is muted. The bot must have been
+    /// invited with the "applications.commands" scope (see the README); if it wasn't, the log says so and calls play as usual.
+    mute_commands: bool,
+    /// Mute length, minutes
+    ///
+    /// How long /mute lasts when nobody says. It ends by itself, or sooner with /unmute. Up to 1440 (a day).
+    #[schemars(range(min = 1, max = 1440))]
+    mute_minutes: u32,
 }
 
 impl Default for StreamConfig {
@@ -127,6 +139,8 @@ impl Default for StreamConfig {
             hold_commands: false,
             hold_roles: String::new(),
             hold_minutes: 30,
+            mute_commands: false,
+            mute_minutes: 60,
         }
     }
 }
@@ -185,7 +199,7 @@ fn plan(c: &Config, systems: &[String]) -> Result<Plan, String> {
         }
         let filter = s.talkgroups.filter_for(&name)?;
         let priority = logic::parse_talkgroups(&s.priority_talkgroups).map_err(|e| format!("{name}: priority talkgroups: {e}."))?;
-        let hold_roles = logic::parse_role_ids(&s.hold_roles).map_err(|e| format!("{name}: who can hold: {e}."))?;
+        let hold_roles = logic::parse_role_ids(&s.hold_roles).map_err(|e| format!("{name}: who can hold or mute: {e}."))?;
         streams.push(Planned {
             name,
             system: s.system.trim().to_string(),
@@ -202,6 +216,8 @@ fn plan(c: &Config, systems: &[String]) -> Result<Plan, String> {
                 commands: s.hold_commands,
                 hold_roles,
                 hold_minutes: s.hold_minutes.clamp(1, logic::MAX_HOLD_MINUTES),
+                mute_commands: s.mute_commands,
+                mute_minutes: s.mute_minutes.clamp(1, logic::MAX_MUTE_MINUTES),
             },
         });
     }

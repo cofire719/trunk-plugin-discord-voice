@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0]
+
+- **Mute talkgroups from Discord.** New slash commands, off until you turn on **Let people in Discord mute talkgroups**: `/mute` skips the
+  talkgroups you name (up to 10 at a time) for a while, `/unmute` plays them again (with no talkgroup, all of them), and `/muted` shows what is
+  muted and how many calls each has skipped. Use it for a talkgroup that talks too much or has interference. A mute ends by itself
+  (**Mute length, minutes**, 60 unless you change it, up to 1440), and the log and Discord say how many calls it skipped.
+- A hold comes first: a held talkgroup plays even if it is muted, and the mute applies again when the hold ends.
+- The setting **Who can hold** is now **Who can hold or mute**. It decides who may use `/mute` and `/unmute` too. Nothing needs changing.
+
 ## [0.4.0]
 
 - **Hold more than one talkgroup.** `/hold talkgroup:8240,8241` plays only those talkgroups (up to 10). The talkgroup box suggests
