@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.1]
+
+- The macOS build is back. 0.5.0 was published without its macOS archive. Nothing else changed.
+
 ## [0.5.0]
 
 - **Mute talkgroups from Discord.** New slash commands, off until you turn on **Let people in Discord mute talkgroups**: `/mute` skips the

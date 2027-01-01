@@ -34,6 +34,9 @@ is not kept running: bring its runner online before you tag, and stop it when th
 - The Mac needs Xcode's command line tools, Rust with both Apple targets (`aarch64-apple-darwin` and `x86_64-apple-darwin`), and CMake
   (Opus is built from source). After installing or moving any of them, run `./env.sh` in the runner's folder so the runner knows
   where they are.
+- Start the runner from a new Terminal window on the Mac. The build finds CMake through that window's PATH, so CMake's folder must be on
+  the PATH in every window (a line in `~/.zshrc`). A release built without it fails within minutes with "is `cmake` not installed?", and is
+  then published without its macOS archive.
 - Only the macOS job of this workflow uses the runner. Keep it that way: the repository is public, so other workflows, and pull
   requests, must stay on GitHub's machines.
 - To retire the runner: in the runner's folder, `./config.sh remove --token <a removal token>` (made with
