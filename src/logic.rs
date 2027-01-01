@@ -323,16 +323,79 @@ pub fn may_hold(manages_server: bool, roles: &[u64], allowed: &[u64]) -> bool {
     manages_server || roles.iter().any(|r| allowed.contains(r))
 }
 
-/// A talkgroup held: only its calls play, until the time is up.
+/// The most talkgroups one hold can name.
+pub const MAX_HELD: usize = 10;
+
+/// How a talkgroup reads in a message: its name, with its number if the name doesn't have it.
+fn shown(talkgroup: u32, label: &str, bold: bool) -> String {
+    let n = talkgroup.to_string();
+    let name = if bold { format!("**{label}**") } else { label.to_string() };
+    if label.contains(&n) {
+        name
+    } else {
+        format!("{name} ({n})")
+    }
+}
+
+/// Talkgroups held: only their calls play, until the time is up.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hold {
     /// Tells one hold from the next, so a timer set for an earlier hold can't end a later one.
     pub id: u64,
-    pub talkgroup: u32,
-    pub label: String,
+    /// The talkgroups held, each with the name it goes by.
+    pub talkgroups: Vec<(u32, String)>,
     /// Who asked for it.
     pub by: String,
     pub until: Instant,
+    /// Calls on other talkgroups that were skipped while it lasted.
+    pub skipped: u32,
+}
+
+impl Hold {
+    pub fn holds(&self, talkgroup: u32) -> bool {
+        self.talkgroups.iter().any(|(n, _)| *n == talkgroup)
+    }
+
+    /// The talkgroups for a log line: "Fire Dispatch (8240), Fire Tac (8241)".
+    pub fn names(&self) -> String {
+        self.talkgroups.iter().map(|(n, l)| shown(*n, l, false)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The same with each name in bold, for Discord.
+    pub fn names_bold(&self) -> String {
+        self.talkgroups.iter().map(|(n, l)| shown(*n, l, true)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Why a call on another talkgroup is skipped.
+    pub fn reason(&self) -> String {
+        let numbers = self.talkgroups.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>().join(", ");
+        if self.talkgroups.len() == 1 {
+            format!("on hold: only talkgroup {numbers} is playing")
+        } else {
+            format!("on hold: only talkgroups {numbers} are playing")
+        }
+    }
+
+    /// "No calls", "1 call" or "12 calls": how many were skipped.
+    pub fn skipped_phrase(&self) -> String {
+        match self.skipped {
+            0 => "No calls".to_string(),
+            1 => "1 call".to_string(),
+            n => format!("{n} calls"),
+        }
+    }
+
+    /// What the bot's status says while the hold lasts (Discord allows 128 characters).
+    pub fn status(&self) -> String {
+        let names = self.talkgroups.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join(", ");
+        let text = format!("hold: {names}");
+        if text.chars().count() > 100 {
+            let mut cut: String = text.chars().take(99).collect();
+            cut.push('\u{2026}');
+            return cut;
+        }
+        text
+    }
 }
 
 /// What a hold means for a call.
@@ -340,10 +403,10 @@ pub struct Hold {
 pub enum HoldCheck {
     /// Nothing is held.
     Free,
-    /// This call is on the held talkgroup.
+    /// This call is on a held talkgroup.
     Held,
-    /// Another talkgroup is held: this call is skipped.
-    Blocked(u32),
+    /// Other talkgroups are held: this call is skipped.
+    Blocked,
 }
 
 /// The hold on a stream, if there is one.
@@ -354,12 +417,12 @@ pub struct HoldState {
 }
 
 impl HoldState {
-    /// Holds a talkgroup, in place of any hold there was.
-    pub fn start(&mut self, talkgroup: u32, label: String, by: String, now: Instant, len: Duration) -> Hold {
+    /// Holds talkgroups, in place of any hold there was: the new hold, and the one it replaced if that was still in force.
+    pub fn start(&mut self, talkgroups: Vec<(u32, String)>, by: String, now: Instant, len: Duration) -> (Hold, Option<Hold>) {
         self.next += 1;
-        let hold = Hold { id: self.next, talkgroup, label, by, until: now + len };
-        self.current = Some(hold.clone());
-        hold
+        let hold = Hold { id: self.next, talkgroups, by, until: now + len, skipped: 0 };
+        let replaced = self.current.replace(hold.clone()).filter(|h| now < h.until);
+        (hold, replaced)
     }
 
     /// The hold, while its time isn't up.
@@ -367,7 +430,7 @@ impl HoldState {
         self.current.as_ref().filter(|h| now < h.until)
     }
 
-    /// Ends the hold by hand: the hold that was in force, if there was one.
+    /// Ends the hold by hand: the hold that was in force, if there was one, with its count of skipped calls.
     pub fn release(&mut self, now: Instant) -> Option<Hold> {
         let hold = self.current.take();
         hold.filter(|h| now < h.until)
@@ -384,9 +447,16 @@ impl HoldState {
     pub fn check(&self, talkgroup: u32, now: Instant) -> HoldCheck {
         match self.active(now) {
             None => HoldCheck::Free,
-            Some(h) if h.talkgroup == talkgroup => HoldCheck::Held,
-            Some(h) => HoldCheck::Blocked(h.talkgroup),
+            Some(h) if h.holds(talkgroup) => HoldCheck::Held,
+            Some(_) => HoldCheck::Blocked,
         }
+    }
+
+    /// A call was skipped because of the hold: counts it, and says why.
+    pub fn skip(&mut self, now: Instant) -> Option<String> {
+        let hold = self.current.as_mut().filter(|h| now < h.until)?;
+        hold.skipped += 1;
+        Some(hold.reason())
     }
 }
 
@@ -449,6 +519,59 @@ pub fn parse_hold_target(raw: &str, recent: &Recent) -> Result<u32, String> {
         [_, _] => Err(format!("More than one talkgroup matches '{t}'. Type the talkgroup's number instead")),
         _ => Err(format!("'{t}' isn't a talkgroup this bot has heard lately. Type its number, such as 8240")),
     }
+}
+
+/// The talkgroups meant by what was typed: one or more, separated by commas, each as `parse_hold_target` reads it.
+pub fn parse_hold_targets(raw: &str, recent: &Recent) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let n = parse_hold_target(part, recent)?;
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    if out.is_empty() {
+        return Err("Type at least one talkgroup, such as 8240".to_string());
+    }
+    if out.len() > MAX_HELD {
+        return Err(format!("A hold can name up to {MAX_HELD} talkgroups, and that is {}", out.len()));
+    }
+    Ok(out)
+}
+
+/// The suggestions under /hold: (what the list shows, what is filled in). Talkgroups already named before the last comma are kept,
+/// and the suggestions are for the one being typed after it.
+pub fn suggest_choices(raw: &str, recent: &Recent, max: usize) -> Vec<(String, String)> {
+    let (done, typed) = match raw.rfind([',', ';']) {
+        Some(i) => (&raw[..i], &raw[i + 1..]),
+        None => ("", raw),
+    };
+    let mut chosen: Vec<u32> = Vec::new();
+    for part in done.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        if let Ok(n) = parse_hold_target(part, recent) {
+            if !chosen.contains(&n) {
+                chosen.push(n);
+            }
+        }
+    }
+    if chosen.len() >= MAX_HELD {
+        return Vec::new();
+    }
+    let said: Vec<String> = chosen.iter().map(u32::to_string).collect();
+    recent
+        .find(typed, max + chosen.len())
+        .into_iter()
+        .filter(|(n, _)| !chosen.contains(n))
+        .filter_map(|(n, label)| {
+            if chosen.is_empty() {
+                return Some((choice_name(n, &label), n.to_string()));
+            }
+            let value = format!("{},{n}", said.join(","));
+            let name: String = format!("{}, {}", said.join(", "), choice_name(n, &label)).chars().take(100).collect();
+            (value.len() <= 100).then_some((name, value))
+        })
+        .take(max)
+        .collect()
 }
 
 #[cfg(test)]
@@ -775,30 +898,93 @@ mod tests {
         assert!(may_hold(false, &[222_222_222_222_222_222, 111_111_111_111_111_111], &allowed));
     }
 
+    fn tg(n: u32, label: &str) -> (u32, String) {
+        (n, label.to_string())
+    }
+
     #[test]
     fn a_hold_blocks_other_talkgroups_until_its_time_is_up() {
         let t = Instant::now();
         let mut h = HoldState::default();
         assert_eq!(h.check(8240, t), HoldCheck::Free);
-        let hold = h.start(8240, "Fire dispatch".into(), "Sam".into(), t, Duration::from_secs(600));
+        let (hold, replaced) = h.start(vec![tg(8240, "Fire dispatch")], "Sam".into(), t, Duration::from_secs(600));
+        assert!(replaced.is_none());
         assert_eq!(h.check(8240, t), HoldCheck::Held);
-        assert_eq!(h.check(4272, t), HoldCheck::Blocked(8240));
+        assert_eq!(h.check(4272, t), HoldCheck::Blocked);
         assert_eq!(h.active(t).unwrap().by, "Sam");
         // Time is up: calls play again, even before the timer has announced it.
         let later = t + Duration::from_secs(601);
         assert_eq!(h.check(4272, later), HoldCheck::Free);
         assert!(h.active(later).is_none());
         // The timer then ends it, once.
-        assert_eq!(h.expire(hold.id, later).map(|x| x.talkgroup), Some(8240));
+        assert_eq!(h.expire(hold.id, later).map(|x| x.talkgroups[0].0), Some(8240));
         assert!(h.expire(hold.id, later).is_none());
+    }
+
+    #[test]
+    fn several_talkgroups_can_be_held_at_once() {
+        let t = Instant::now();
+        let mut h = HoldState::default();
+        let (hold, _) = h.start(vec![tg(8240, "Fire Dispatch"), tg(8241, "Fire Tac")], "Sam".into(), t, Duration::from_secs(600));
+        assert!(hold.holds(8240) && hold.holds(8241) && !hold.holds(4272));
+        assert_eq!(h.check(8240, t), HoldCheck::Held);
+        assert_eq!(h.check(8241, t), HoldCheck::Held);
+        assert_eq!(h.check(4272, t), HoldCheck::Blocked);
+        assert_eq!(hold.reason(), "on hold: only talkgroups 8240, 8241 are playing");
+        assert_eq!(hold.names(), "Fire Dispatch (8240), Fire Tac (8241)");
+        assert_eq!(hold.names_bold(), "**Fire Dispatch** (8240), **Fire Tac** (8241)");
+        // A name that already has its number isn't given the number again.
+        let (one, _) = h.start(vec![tg(4272, "pubdtrs 4272")], "Sam".into(), t, Duration::from_secs(60));
+        assert_eq!(one.names(), "pubdtrs 4272");
+        assert_eq!(one.reason(), "on hold: only talkgroup 4272 is playing");
+    }
+
+    #[test]
+    fn skipped_calls_are_counted_until_the_hold_ends() {
+        let t = Instant::now();
+        let mut h = HoldState::default();
+        assert!(h.skip(t).is_none(), "nothing is held, so nothing is skipped");
+        let (hold, _) = h.start(vec![tg(8240, "Fire Dispatch")], "Sam".into(), t, Duration::from_secs(600));
+        assert_eq!(hold.skipped_phrase(), "No calls");
+        assert_eq!(h.skip(t).as_deref(), Some("on hold: only talkgroup 8240 is playing"));
+        assert_eq!(h.active(t).unwrap().skipped_phrase(), "1 call");
+        for _ in 0..11 {
+            h.skip(t);
+        }
+        // Released: the count goes with it.
+        let ended = h.release(t).unwrap();
+        assert_eq!(ended.skipped, 12);
+        assert_eq!(ended.skipped_phrase(), "12 calls");
+        // After the time is up nothing more is counted.
+        let (again, _) = h.start(vec![tg(1, "a")], "Sam".into(), t, Duration::from_secs(60));
+        assert!(h.skip(t + Duration::from_secs(61)).is_none());
+        assert_eq!(h.expire(again.id, t + Duration::from_secs(61)).unwrap().skipped, 0);
+    }
+
+    #[test]
+    fn a_new_hold_replaces_the_old_one_and_reports_it() {
+        let t = Instant::now();
+        let mut h = HoldState::default();
+        let (first, _) = h.start(vec![tg(1, "a")], "x".into(), t, Duration::from_secs(600));
+        h.skip(t);
+        h.skip(t);
+        let (second, replaced) = h.start(vec![tg(2, "b")], "y".into(), t, Duration::from_secs(600));
+        assert_ne!(first.id, second.id);
+        let replaced = replaced.expect("the first hold was still in force");
+        assert_eq!((replaced.id, replaced.skipped), (first.id, 2));
+        assert_eq!(h.check(1, t), HoldCheck::Blocked);
+        assert_eq!(h.check(2, t), HoldCheck::Held);
+        // One whose time was up isn't reported as replaced.
+        let (_, replaced) = h.start(vec![tg(3, "c")], "z".into(), t + Duration::from_secs(700), Duration::from_secs(60));
+        assert!(replaced.is_none());
     }
 
     #[test]
     fn an_old_timer_cannot_end_a_newer_hold() {
         let t = Instant::now();
         let mut h = HoldState::default();
-        let first = h.start(1, "a".into(), "x".into(), t, Duration::from_secs(60));
-        let second = h.start(2, "b".into(), "y".into(), t, Duration::from_secs(3600));
+        let (first, _) = h.start(vec![tg(1, "a")], "x".into(), t, Duration::from_secs(60));
+        let (second, _) = h.start(vec![tg(2, "b")], "y".into(), t, Duration::from_secs(3600));
         assert_ne!(first.id, second.id);
         // The first hold's timer goes off: the second hold stays.
         assert!(h.expire(first.id, t + Duration::from_secs(61)).is_none());
@@ -812,15 +998,28 @@ mod tests {
         let t = Instant::now();
         let mut h = HoldState::default();
         assert!(h.release(t).is_none());
-        let hold = h.start(8240, "Fire dispatch".into(), "Sam".into(), t, Duration::from_secs(600));
-        assert_eq!(h.release(t).map(|x| x.talkgroup), Some(8240));
+        let (hold, _) = h.start(vec![tg(8240, "Fire dispatch")], "Sam".into(), t, Duration::from_secs(600));
+        assert_eq!(h.release(t).map(|x| x.talkgroups[0].0), Some(8240));
         assert_eq!(h.check(4272, t), HoldCheck::Free);
         // Its timer goes off later and finds nothing to announce.
         assert!(h.expire(hold.id, t + Duration::from_secs(601)).is_none());
         // A hold whose time was already up isn't "released": there was nothing in force.
-        let old = h.start(1, "a".into(), "x".into(), t, Duration::from_secs(60));
+        let (old, _) = h.start(vec![tg(1, "a")], "x".into(), t, Duration::from_secs(60));
         assert!(h.release(t + Duration::from_secs(61)).is_none());
         assert!(h.expire(old.id, t + Duration::from_secs(61)).is_none());
+    }
+
+    #[test]
+    fn the_status_names_what_is_held() {
+        let t = Instant::now();
+        let mut h = HoldState::default();
+        let (hold, _) = h.start(vec![tg(8240, "Fire Dispatch"), tg(8241, "Fire Tac")], "Sam".into(), t, Duration::from_secs(60));
+        assert_eq!(hold.status(), "hold: Fire Dispatch, Fire Tac");
+        let many: Vec<(u32, String)> = (1..=10).map(|n| (n, "a very long talkgroup name".to_string())).collect();
+        let (long, _) = h.start(many, "Sam".into(), t, Duration::from_secs(60));
+        let text = long.status();
+        assert_eq!(text.chars().count(), 100);
+        assert!(text.ends_with('\u{2026}'));
     }
 
     #[test]
@@ -868,5 +1067,53 @@ mod tests {
         assert!(parse_hold_target("", &r).is_err());
         assert!(parse_hold_target("0", &r).is_err());
         assert!(parse_hold_target("-5", &r).is_err());
+    }
+
+    #[test]
+    fn several_talkgroups_can_be_typed() {
+        let mut r = Recent::new(10);
+        r.note(8240, "Fire Dispatch");
+        r.note(8241, "Fire Tac");
+        r.note(4272, "Pueblo PD Dispatch");
+        assert_eq!(parse_hold_targets("8240", &r), Ok(vec![8240]));
+        assert_eq!(parse_hold_targets("8240, 8241", &r), Ok(vec![8240, 8241]));
+        assert_eq!(parse_hold_targets("8240,8241;4272", &r), Ok(vec![8240, 8241, 4272]));
+        assert_eq!(parse_hold_targets("8240 · Fire Dispatch, fire tac", &r), Ok(vec![8240, 8241]));
+        assert_eq!(parse_hold_targets("8240, 8240", &r), Ok(vec![8240]), "the same one twice counts once");
+        assert_eq!(parse_hold_targets(" 8240 ,, 8241 ", &r), Ok(vec![8240, 8241]));
+        assert!(parse_hold_targets("", &r).is_err());
+        assert!(parse_hold_targets(" , ", &r).is_err());
+        assert!(parse_hold_targets("8240, nothing like it", &r).unwrap_err().contains("heard lately"));
+        let eleven = (1..=11).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        assert!(parse_hold_targets(&eleven, &r).unwrap_err().contains("up to 10"));
+        let ten = (1..=10).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        assert_eq!(parse_hold_targets(&ten, &r).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn suggestions_continue_after_a_comma() {
+        let mut r = Recent::new(10);
+        r.note(4272, "Pueblo PD Dispatch");
+        r.note(8241, "Fire Tac");
+        r.note(8240, "Fire Dispatch");
+        // Nothing named yet: what fills in is the number alone.
+        let first = suggest_choices("82", &r, 25);
+        assert_eq!(first, vec![("8240 · Fire Dispatch".to_string(), "8240".to_string()), ("8241 · Fire Tac".to_string(), "8241".to_string())]);
+        // After a comma: the ones named stay, and aren't offered again.
+        let next = suggest_choices("8240, ", &r, 25);
+        let values: Vec<&str> = next.iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(values, vec!["8240,8241", "8240,4272"]);
+        assert!(next[0].0.starts_with("8240, 8241"));
+        // What was picked before is read back from its name too.
+        let again = suggest_choices("8240 · Fire Dispatch, fire", &r, 25);
+        assert_eq!(again.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec!["8240,8241"]);
+        // Every value can be typed back in and means the same talkgroups.
+        for (_, v) in &next {
+            assert!(parse_hold_targets(v, &r).is_ok());
+        }
+        // Nothing is offered past the limit, and lists fit Discord.
+        let ten = (1..=10).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        assert!(suggest_choices(&format!("{ten}, "), &r, 25).is_empty());
+        assert!(suggest_choices("8240, ", &r, 25).iter().all(|(n, v)| n.chars().count() <= 100 && v.len() <= 100));
     }
 }

@@ -16,7 +16,7 @@ traffic, on a phone or a computer, without listening to a feed or opening anothe
 - **Priority talkgroups.** List the talkgroups that matter most, and their calls play ahead of the rest
   when calls are waiting. A call that is already playing is never cut off.
 - **Hold a talkgroup from Discord.** When something important is happening, someone with permission types
-  `/hold` and a talkgroup, and only that talkgroup plays until the hold runs out or someone types `/release`.
+  `/hold` and one or more talkgroups, and only those play until the hold runs out or someone types `/release`.
   See [Holding a talkgroup](#holding-a-talkgroup-from-discord). Off until you turn it on.
 - **Steady loudness.** Each call is brought to about the same loudness, so quiet radio audio is easy to hear
   without turning Volume up, and loud calls don't jump out. Loud moments are eased, not cut off.
@@ -74,12 +74,16 @@ talkgroup** in the stream's settings and apply. The bot then adds three commands
 | Command | What it does |
 |---|---|
 | `/hold talkgroup:8240` | Plays only that talkgroup. Every other call is skipped (shown as Skipped, "on hold") until the time is up. A call that is already playing is not cut off. The talkgroup box suggests talkgroups heard lately, with their names, as you type. Add `minutes:` to choose how long (up to 240) |
+| `/hold talkgroup:8240,8241` | The same for several talkgroups (up to 10): put commas between them. After a comma, the box suggests the next one |
 | `/release` | Ends the hold. Every call plays again |
-| `/held` | Shows what is held, who asked, and until when. Only you see the answer |
+| `/held` | Shows what is held, who asked, until when, and how many calls it has skipped so far. Only you see the answer |
 
 A hold ends by itself, so a forgotten hold can't silence the channel overnight. When it does, the bot says so in the
 voice channel's chat, if it may write there (give it **Send Messages** on that channel; it's not needed otherwise).
-A new `/hold` replaces the one before it.
+A new `/hold` replaces the one before it. When a hold ends, the log and the message in Discord say how many calls it skipped.
+
+While talkgroups are held and nothing is playing, the bot's status says "hold:" and their names (if **Show the talkgroup in the
+bot's status** is on).
 
 **Who can use it.** `/hold` and `/release` work for people who can manage the server, and for anyone with a role you list in
 **Who can hold**. To get a role's ID, turn on Developer Mode (Settings, Advanced), open Server Settings, Roles, press and
@@ -94,6 +98,7 @@ If the bot lacks the scope, the log says so, and calls play as usual.
 Turning the setting off removes the three commands from the server the next time the plugin starts.
 
 A hold is by talkgroup number. If a stream plays more than one system and two of them use the same number, a hold applies to both.
+Names you type that contain a comma can't be used in a list: use the numbers.
 
 ## Settings
 
@@ -111,7 +116,7 @@ A hold is by talkgroup number. If a stream plays more than one system and two of
 | Max wait, seconds | A call waiting longer than this for its turn is dropped |
 | Priority talkgroups | Talkgroup numbers with commas between them, such as `4272, 4273`. Their calls play ahead of the others. Empty: none |
 | Only play when someone is listening | On (the default): calls are skipped while nobody else is in the voice channel |
-| Show the talkgroup in the bot's status | On (the default): the bot's status says which talkgroup is playing |
+| Show the talkgroup in the bot's status | On (the default): the bot's status says which talkgroup is playing, and which are held while a hold is on |
 | Let people in Discord hold a talkgroup | Off (the default). On: the bot adds the commands `/hold`, `/release` and `/held` to the server |
 | Who can hold | Role IDs with commas between them. People with one of these roles, and anyone who can manage the server, may use `/hold` and `/release`. Empty: only people who can manage the server |
 | Hold length, minutes | How long `/hold` lasts when it isn't told (30 unless you change it). Up to 240 |

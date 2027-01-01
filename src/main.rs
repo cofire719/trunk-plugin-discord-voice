@@ -88,12 +88,13 @@ struct StreamConfig {
     only_when_listening: bool,
     /// Show the talkgroup in the bot's status
     ///
-    /// On: while a call plays, the bot's status in Discord says "Playing" and the talkgroup's name.
+    /// On: while a call plays, the bot's status in Discord says "Playing" and the talkgroup's name. While talkgroups are held and nothing
+    /// is playing, it says "hold:" and their names.
     show_playing: bool,
     /// Let people in Discord hold a talkgroup
     ///
-    /// On: the bot adds three commands to the server. /hold plays only one talkgroup for a while (it ends by itself), /release goes back to
-    /// every call, and /held shows what is held. The bot must have been invited with the "applications.commands" scope (see the README);
+    /// On: the bot adds three commands to the server. /hold plays only the talkgroups you name, one or up to 10, for a while (it ends by itself), /release goes back to
+    /// every call, and /held shows what is held, and how many calls it has skipped. The bot must have been invited with the "applications.commands" scope (see the README);
     /// if it wasn't, the log says so and calls play as usual.
     hold_commands: bool,
     /// Who can hold

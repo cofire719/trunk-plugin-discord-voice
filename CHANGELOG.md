@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0]
+
+- **Hold more than one talkgroup.** `/hold talkgroup:8240,8241` plays only those talkgroups (up to 10). The talkgroup box suggests
+  talkgroups heard lately, and after a comma it goes on to the next one.
+- **The bot's status shows the hold.** While talkgroups are held and nothing is playing, the status says "hold:" and their names, so
+  anyone who joins the channel can see why only some calls play. It follows the existing setting **Show the talkgroup in the bot's
+  status**.
+- **Skipped calls are counted.** The log says how many calls a hold skipped when it ends (by `/release`, by running out, or because a new
+  `/hold` replaced it), and so do the messages in Discord. `/held` shows the count so far.
+- Release routine for the maintainer: added RELEASING.md.
+
 ## [0.3.0]
 
 - **Hold a talkgroup from Discord.** New slash commands, off until you turn on **Let people in Discord hold a talkgroup**:
