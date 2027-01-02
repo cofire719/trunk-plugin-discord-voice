@@ -24,8 +24,11 @@ is not kept running: bring its runner online before you tag, and stop it when th
 5. When the run has finished, stop the runner (Ctrl+C in that Terminal window).
 6. Check the release has all of its files with `gh release view v<version> --json assets --jq '.assets[].name'`: an archive for each
    of Linux x86_64, Linux aarch64, macOS and Windows, the manifest, and `SHA256SUMS`.
-7. Open a pull request on the registry (`TrunkRecorder/plugins`): `./add-release <repository URL> v<version>`, then
-   `./check plugins/<id>.json`.
+7. Nothing to submit. The registry finds new releases of a plugin it has already approved, checks them and lists them by itself within
+   about an hour. To see it listed:
+   `gh api repos/TrunkRecorder/plugins/contents/plugins/discord-voice.json --jq .content | base64 -d | grep -o '"version": *"[^"]*"'`
+   (A pull request is needed only to list a new plugin the first time: `./add-release <repository URL> v<version>`, then
+   `./check plugins/<id>.json`, and open it with the entry, `index.json` and `approved.json`.)
 
 ## Good to know
 

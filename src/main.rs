@@ -99,7 +99,7 @@ struct StreamConfig {
     hold_commands: bool,
     /// Who can hold or mute
     ///
-    /// Role IDs, separated by commas. People with one of these roles can use /hold, /release, /mute and /unmute, and so can anyone who
+    /// Role IDs, separated by commas. People with one of these roles can use /hold, /release, /mute, /mutestream and /unmute, and so can anyone who
     /// can manage the server. Empty: only people who can manage the server.
     hold_roles: String,
     /// Hold length, minutes
@@ -109,14 +109,15 @@ struct StreamConfig {
     hold_minutes: u32,
     /// Let people in Discord mute talkgroups
     ///
-    /// On: the bot adds three commands to the server. /mute skips the talkgroups you name, one or up to 10, for a while (it ends by itself),
-    /// /unmute plays them again (with no talkgroup, all of them), and /muted shows what is muted, and how many calls it has skipped. Use it for a
-    /// talkgroup that talks too much or has interference. A /hold comes first: a held talkgroup plays even if it is muted. The bot must have been
-    /// invited with the "applications.commands" scope (see the README); if it wasn't, the log says so and calls play as usual.
+    /// On: the bot adds four commands to the server. /mute skips the talkgroups you name, one or up to 10, for a while (it ends by itself),
+    /// /mutestream skips every call for a while, /unmute plays them again (with nothing chosen, everything), and /muted shows what is muted, and
+    /// how many calls it has skipped. Use it for a talkgroup that talks too much or has interference. A /hold comes before a talkgroup mute: a
+    /// held talkgroup plays even if it is muted. Muting the whole stream comes before a hold. The bot must have been invited with the
+    /// "applications.commands" scope (see the README); if it wasn't, the log says so and calls play as usual.
     mute_commands: bool,
     /// Mute length, minutes
     ///
-    /// How long /mute lasts when nobody says. It ends by itself, or sooner with /unmute. Up to 1440 (a day).
+    /// How long /mute and /mutestream last when nobody says. They end by themselves, or sooner with /unmute. Up to 1440 (a day).
     #[schemars(range(min = 1, max = 1440))]
     mute_minutes: u32,
 }

@@ -511,10 +511,41 @@ pub fn mute_summary(list: &[Mute]) -> String {
     format!("{} ({parts})", calls_phrase(total))
 }
 
-/// The talkgroups muted on a stream.
+/// The whole stream muted: every call is skipped until the time is up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamMute {
+    /// Who asked for it.
+    pub by: String,
+    pub until: Instant,
+    /// Calls that were skipped while it lasted.
+    pub skipped: u32,
+}
+
+/// The word that stands for the whole stream under /unmute.
+pub const STREAM_WORD: &str = "stream";
+
+/// Takes the word for the whole stream out of what was typed under /unmute ("stream", or "the whole stream"). Returns whether it was there,
+/// and the rest (the talkgroups, with commas between).
+pub fn split_stream_word(typed: &str) -> (bool, String) {
+    let mut stream = false;
+    let rest: Vec<&str> = typed
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .filter(|w| {
+            let said = w.eq_ignore_ascii_case(STREAM_WORD) || w.eq_ignore_ascii_case("the whole stream") || w.eq_ignore_ascii_case("whole stream");
+            stream |= said;
+            !said
+        })
+        .collect();
+    (stream, rest.join(","))
+}
+
+/// The talkgroups muted on a stream, and whether the whole stream is.
 #[derive(Default)]
 pub struct MuteState {
     items: Vec<Mute>,
+    stream: Option<StreamMute>,
 }
 
 impl MuteState {
@@ -583,6 +614,41 @@ impl MuteState {
         self.items = kept;
         gone
     }
+
+    /// Mutes the whole stream until `now + len`. If it already is, the time starts over and the count is kept (or starts at zero, if it
+    /// had run out).
+    pub fn start_stream(&mut self, by: &str, now: Instant, len: Duration) -> StreamMute {
+        let skipped = self.stream.as_ref().filter(|m| now < m.until).map_or(0, |m| m.skipped);
+        let m = StreamMute { by: by.to_string(), until: now + len, skipped };
+        self.stream = Some(m.clone());
+        m
+    }
+
+    /// The whole-stream mute, if it is in force.
+    pub fn stream_active(&self, now: Instant) -> Option<StreamMute> {
+        self.stream.clone().filter(|m| now < m.until)
+    }
+
+    /// A call was skipped because the whole stream is muted: counts it, and says why. None if it isn't muted.
+    pub fn skip_stream(&mut self, now: Instant) -> Option<String> {
+        let m = self.stream.as_mut().filter(|m| now < m.until)?;
+        m.skipped += 1;
+        Some("muted: the whole stream".to_string())
+    }
+
+    /// Ends the whole-stream mute by hand, if it was in force.
+    pub fn clear_stream(&mut self, now: Instant) -> Option<StreamMute> {
+        self.stream.take().filter(|m| now < m.until)
+    }
+
+    /// Takes away the whole-stream mute if its time is up, and returns it. A timer may call this when it ran out.
+    pub fn expire_stream(&mut self, now: Instant) -> Option<StreamMute> {
+        if self.stream.as_ref().is_some_and(|m| now >= m.until) {
+            self.stream.take()
+        } else {
+            None
+        }
+    }
 }
 
 /// What a hold and the mutes mean for a call.
@@ -590,15 +656,19 @@ impl MuteState {
 pub enum Screen {
     /// Plays as usual.
     Play,
-    /// On a held talkgroup: plays ahead of the rest, even if the talkgroup is muted.
+    /// On a held talkgroup: plays ahead of the rest, even if the talkgroup is muted (but not if the whole stream is).
     Held,
     /// Skipped, and why.
     Skip(String),
 }
 
-/// Decides a call by its talkgroup. A hold comes first: it lets its talkgroups through, muted or not, and skips the others. With
-/// no hold, a muted talkgroup is skipped. The skipped call is counted where it was decided.
+/// Decides a call by its talkgroup. Muting the whole stream comes first: nothing plays, held or not. Then a hold: it lets its
+/// talkgroups through, muted or not, and skips the others. With no hold, a muted talkgroup is skipped. The skipped call is counted
+/// where it was decided.
 pub fn screen(hold: &mut HoldState, mutes: &mut MuteState, talkgroup: u32, now: Instant) -> Screen {
+    if let Some(why) = mutes.skip_stream(now) {
+        return Screen::Skip(why);
+    }
     match hold.check(talkgroup, now) {
         HoldCheck::Held => Screen::Held,
         HoldCheck::Blocked => hold.skip(now).map_or(Screen::Play, Screen::Skip),
@@ -1399,5 +1469,93 @@ mod tests {
         let next = suggest_choices("4308, bad", &r, 25);
         assert_eq!(next.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), vec!["4308,4309"]);
         assert_eq!(parse_hold_targets("4308, bad repeater", &r), Ok(vec![4308, 4309]));
+    }
+
+    #[test]
+    fn the_whole_stream_is_skipped_until_its_time_is_up() {
+        let t = Instant::now();
+        let mut hold = HoldState::default();
+        let mut mutes = MuteState::default();
+        assert_eq!(screen(&mut hold, &mut mutes, 4308, t), Screen::Play);
+        let m = mutes.start_stream("Sam", t, Duration::from_secs(600));
+        assert_eq!((m.by.as_str(), m.skipped), ("Sam", 0));
+        assert_eq!(screen(&mut hold, &mut mutes, 4308, t), Screen::Skip("muted: the whole stream".into()));
+        assert_eq!(screen(&mut hold, &mut mutes, 9999, t), Screen::Skip("muted: the whole stream".into()));
+        assert_eq!(mutes.stream_active(t).map(|m| m.skipped), Some(2));
+        // Time is up: calls play again even before anything has removed it.
+        let later = t + Duration::from_secs(601);
+        assert_eq!(mutes.stream_active(later), None);
+        assert_eq!(screen(&mut hold, &mut mutes, 4308, later), Screen::Play);
+        assert_eq!(mutes.expire_stream(t + Duration::from_secs(10)), None, "not yet due");
+        assert_eq!(mutes.expire_stream(later).map(|m| m.skipped), Some(2));
+        assert_eq!(mutes.expire_stream(later), None, "only once");
+    }
+
+    #[test]
+    fn muting_the_stream_again_starts_over_and_keeps_the_count() {
+        let t = Instant::now();
+        let mut mutes = MuteState::default();
+        mutes.start_stream("Sam", t, Duration::from_secs(60));
+        mutes.skip_stream(t);
+        let again = mutes.start_stream("Kim", t + Duration::from_secs(30), Duration::from_secs(60));
+        assert_eq!((again.by.as_str(), again.skipped), ("Kim", 1));
+        assert_eq!(again.until, t + Duration::from_secs(90));
+        // The first timer goes off while the second mute is in force: nothing is taken away.
+        assert_eq!(mutes.expire_stream(t + Duration::from_secs(61)), None);
+        assert!(mutes.stream_active(t + Duration::from_secs(61)).is_some());
+        // One that had run out and was muted again starts at zero.
+        let fresh = mutes.start_stream("Kim", t + Duration::from_secs(200), Duration::from_secs(60));
+        assert_eq!(fresh.skipped, 0);
+    }
+
+    #[test]
+    fn unmuting_the_stream_reports_only_what_was_in_force() {
+        let t = Instant::now();
+        let mut mutes = MuteState::default();
+        assert_eq!(mutes.clear_stream(t), None);
+        mutes.start_stream("Sam", t, Duration::from_secs(60));
+        mutes.skip_stream(t);
+        assert_eq!(mutes.clear_stream(t + Duration::from_secs(5)).map(|m| m.skipped), Some(1));
+        assert_eq!(mutes.stream_active(t), None);
+        // Ones whose time was already up aren't reported as unmuted.
+        mutes.start_stream("Sam", t, Duration::from_secs(60));
+        assert_eq!(mutes.clear_stream(t + Duration::from_secs(61)), None);
+        // The talkgroup mutes are separate: clearing one leaves the other.
+        mutes.start(vec![tg(4308, "Noisy")], "Sam", t, Duration::from_secs(60)).unwrap();
+        mutes.start_stream("Sam", t, Duration::from_secs(60));
+        mutes.clear_stream(t);
+        assert!(mutes.is_muted(4308, t));
+        mutes.start_stream("Sam", t, Duration::from_secs(60));
+        mutes.clear(t);
+        assert!(mutes.stream_active(t).is_some(), "clear() is for talkgroups; the stream has its own");
+    }
+
+    #[test]
+    fn a_stream_mute_comes_before_a_hold() {
+        let t = Instant::now();
+        let mut hold = HoldState::default();
+        let mut mutes = MuteState::default();
+        hold.start(vec![tg(4272, "Main")], "Sam".into(), t, Duration::from_secs(600));
+        assert_eq!(screen(&mut hold, &mut mutes, 4272, t), Screen::Held);
+        mutes.start_stream("Sam", t, Duration::from_secs(300));
+        // Even the held talkgroup is skipped, and counted on the stream mute, not on the hold.
+        assert_eq!(screen(&mut hold, &mut mutes, 4272, t), Screen::Skip("muted: the whole stream".into()));
+        assert_eq!(screen(&mut hold, &mut mutes, 9999, t), Screen::Skip("muted: the whole stream".into()));
+        assert_eq!(mutes.stream_active(t).map(|m| m.skipped), Some(2));
+        assert_eq!(hold.active(t).map(|h| h.skipped), Some(0));
+        // The stream mute ends while the hold still lasts: the hold applies again.
+        let later = t + Duration::from_secs(301);
+        assert_eq!(screen(&mut hold, &mut mutes, 4272, later), Screen::Held);
+        assert!(matches!(screen(&mut hold, &mut mutes, 9999, later), Screen::Skip(why) if why.starts_with("on hold")));
+    }
+
+    #[test]
+    fn the_word_for_the_whole_stream_is_found_under_unmute() {
+        assert_eq!(split_stream_word("stream"), (true, String::new()));
+        assert_eq!(split_stream_word("  The Whole Stream "), (true, String::new()));
+        assert_eq!(split_stream_word("4308, stream"), (true, "4308".to_string()));
+        assert_eq!(split_stream_word("stream,4308,4309"), (true, "4308,4309".to_string()));
+        assert_eq!(split_stream_word("4308, Bad Repeater"), (false, "4308,Bad Repeater".to_string()));
+        assert_eq!(split_stream_word(""), (false, String::new()));
     }
 }

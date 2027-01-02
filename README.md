@@ -19,7 +19,8 @@ traffic, on a phone or a computer, without listening to a feed or opening anothe
   `/hold` and one or more talkgroups, and only those play until the hold runs out or someone types `/release`.
   See [Holding a talkgroup](#holding-a-talkgroup-from-discord). Off until you turn it on.
 - **Mute a talkgroup from Discord.** A talkgroup that talks too much, or has interference, can be skipped for a while with
-  `/mute`, and played again with `/unmute`. See [Muting a talkgroup](#muting-a-talkgroup-from-discord). Off until you turn it on.
+  `/mute`, and played again with `/unmute`. `/mutestream` skips every call for a while. See
+  [Muting a talkgroup](#muting-a-talkgroup-from-discord). Off until you turn it on.
 - **Steady loudness.** Each call is brought to about the same loudness, so quiet radio audio is easy to hear
   without turning Volume up, and loud calls don't jump out. Loud moments are eased, not cut off.
 - **Shows what's playing.** While a call plays, the bot's status in Discord says "Playing" and the
@@ -105,22 +106,29 @@ Names you type that contain a comma can't be used in a list: use the numbers.
 ## Muting a talkgroup from Discord
 
 A talkgroup that talks too much, or has interference, can drown out more interesting traffic. Turn on **Let people in Discord mute
-talkgroups** in the stream's settings and apply. The bot then adds three more commands (it needs the **applications.commands** scope, as
+talkgroups** in the stream's settings and apply. The bot then adds four more commands (it needs the **applications.commands** scope, as
 described above):
 
 | Command | What it does |
 |---|---|
 | `/mute talkgroup:4308` | Skips that talkgroup (shown as Skipped, "muted") until the time is up. A call that is already playing is not cut off. The talkgroup box suggests talkgroups heard lately. Add `minutes:` to choose how long (up to 1440, a day) |
 | `/mute talkgroup:4308,4309` | The same for several talkgroups (up to 10 at a time, 25 muted at once): put commas between them |
-| `/unmute talkgroup:4308` | Plays that talkgroup again. The box suggests the talkgroups that are muted. With no talkgroup, everything is unmuted |
-| `/muted` | Shows what is muted, who asked, until when, and how many calls each has skipped so far. Only you see the answer |
+| `/mutestream` | Skips every call (shown as Skipped, "muted: the whole stream") until the time is up. Add `minutes:` to choose how long |
+| `/unmute talkgroup:4308` | Plays that talkgroup again. The box suggests the talkgroups that are muted, and "The whole stream" while it is muted. With no talkgroup, everything is unmuted, the whole stream too. `/unmute talkgroup:stream` ends only the stream mute |
+| `/muted` | Shows what is muted (the whole stream first), who asked, until when, and how many calls each has skipped so far. Only you see the answer |
 
-A mute ends by itself (after **Mute length, minutes**, 60 unless you change it), so a forgotten mute can't hide a talkgroup for
-good. When it does, the bot says so in the voice channel's chat, if it may write there. Muting a talkgroup again starts its time over.
+A mute ends by itself (after **Mute length, minutes**, 60 unless you change it), so a forgotten mute can't hide a talkgroup, or the
+stream, for good. When it does, the bot says so in the voice channel's chat, if it may write there. Muting again starts the time over.
 When mutes end, the log and the message in Discord say how many calls they skipped.
 
-`/mute` and `/unmute` are for the same people as `/hold`. A hold comes first: while talkgroups are held, a held talkgroup plays even if it is
-muted, and the mute applies again when the hold ends. Mutes are forgotten when the plugin restarts.
+`/mute`, `/mutestream` and `/unmute` are for the same people as `/hold`. Between a hold and the mutes:
+
+- A mute on a talkgroup does not stop a hold on it. While talkgroups are held, a held talkgroup plays even if it is muted, and the mute
+  applies again when the hold ends.
+- Muting the whole stream comes first. While it lasts, nothing plays, held or not, and the calls are counted on the mute, not the hold. The
+  hold keeps running, and applies again when the stream mute ends.
+
+Mutes are forgotten when the plugin restarts.
 
 ## Settings
 
@@ -140,10 +148,10 @@ muted, and the mute applies again when the hold ends. Mutes are forgotten when t
 | Only play when someone is listening | On (the default): calls are skipped while nobody else is in the voice channel |
 | Show the talkgroup in the bot's status | On (the default): the bot's status says which talkgroup is playing, and which are held while a hold is on |
 | Let people in Discord hold a talkgroup | Off (the default). On: the bot adds the commands `/hold`, `/release` and `/held` to the server |
-| Who can hold or mute | Role IDs with commas between them. People with one of these roles, and anyone who can manage the server, may use `/hold`, `/release`, `/mute` and `/unmute`. Empty: only people who can manage the server |
+| Who can hold or mute | Role IDs with commas between them. People with one of these roles, and anyone who can manage the server, may use `/hold`, `/release`, `/mute`, `/mutestream` and `/unmute`. Empty: only people who can manage the server |
 | Hold length, minutes | How long `/hold` lasts when it isn't told (30 unless you change it). Up to 240 |
-| Let people in Discord mute talkgroups | Off (the default). On: the bot adds the commands `/mute`, `/unmute` and `/muted` to the server |
-| Mute length, minutes | How long `/mute` lasts when it isn't told (60 unless you change it). Up to 1440 |
+| Let people in Discord mute talkgroups | Off (the default). On: the bot adds the commands `/mute`, `/mutestream`, `/unmute` and `/muted` to the server |
+| Mute length, minutes | How long `/mute` and `/mutestream` last when they aren't told (60 unless you change it). Up to 1440 |
 
 ## If it doesn't work
 

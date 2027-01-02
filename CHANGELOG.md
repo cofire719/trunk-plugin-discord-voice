@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.0]
+
+- **Mute the whole stream from Discord.** The new `/mutestream` skips every call for a while, with `minutes:` to choose how long (it uses
+  **Mute length, minutes** otherwise, and ends by itself). It comes with the other mute commands, so it is on when **Let people in Discord
+  mute talkgroups** is. `/unmute` with nothing chosen ends it along with the talkgroup mutes, the box under `/unmute` offers "The whole
+  stream" while it is muted, and `/unmute talkgroup:stream` ends only the stream mute. `/muted` lists it first.
+- Muting the whole stream comes before a hold: nothing plays, held or not, until the mute ends, and the hold applies again after. The
+  skipped calls are counted on the mute.
+- Discord Voice now adds `/mutestream` to the server when the mute commands are on. Nothing needs changing in the settings.
+
 ## [0.5.1]
 
 - The macOS build is back. 0.5.0 was published without its macOS archive. Nothing else changed.

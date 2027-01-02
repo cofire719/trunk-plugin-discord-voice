@@ -28,8 +28,9 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::logic::{
-    calls_phrase, hold_length, may_hold, mute_length, mute_names, mute_summary, parse_hold_targets, screen, suggest_choices, Collector, Finished, Gate, Hold,
-    HoldState, Listeners, Mute, MuteState, PlayQueue, Recent, Screen, MAX_HOLD_MINUTES, MAX_MUTED, MAX_MUTE_MINUTES,
+    calls_phrase, hold_length, may_hold, mute_length, mute_names, mute_summary, parse_hold_targets, screen, split_stream_word, suggest_choices, Collector,
+    Finished, Gate, Hold, HoldState, Listeners, Mute, MuteState, PlayQueue, Recent, Screen, StreamMute, MAX_HOLD_MINUTES, MAX_MUTED, MAX_MUTE_MINUTES,
+    STREAM_WORD,
 };
 
 /// Calls waiting to play: the oldest are dropped past this many.
@@ -430,7 +431,7 @@ impl EventHandler for Handler {
 }
 
 /// The slash commands, by name.
-const COMMAND_NAMES: [&str; 6] = ["hold", "release", "held", "mute", "unmute", "muted"];
+const COMMAND_NAMES: [&str; 7] = ["hold", "release", "held", "mute", "unmute", "muted", "mutestream"];
 
 /// The commands that are switched on, by name.
 fn command_names(hold: bool, mute: bool) -> Vec<&'static str> {
@@ -485,11 +486,20 @@ fn mute_commands() -> Vec<CreateCommand> {
                     .min_int_value(1)
                     .max_int_value(u64::from(MAX_MUTE_MINUTES)),
             ),
-        CreateCommand::new("unmute").description("Play muted talkgroups again").dm_permission(false).add_option(
-            CreateCommandOption::new(CommandOptionType::String, "talkgroup", "Talkgroups to unmute, with commas between (leave empty for all)")
-                .set_autocomplete(true),
+        CreateCommand::new("unmute").description("Play muted talkgroups, or the muted stream, again").dm_permission(false).add_option(
+            CreateCommandOption::new(
+                CommandOptionType::String,
+                "talkgroup",
+                "Talkgroups to unmute, with commas between, or the whole stream (leave empty for everything)",
+            )
+            .set_autocomplete(true),
         ),
-        CreateCommand::new("muted").description("Show which talkgroups are muted").dm_permission(false),
+        CreateCommand::new("muted").description("Show what is muted: talkgroups, or the whole stream").dm_permission(false),
+        CreateCommand::new("mutestream").description("Skip every call for a while").dm_permission(false).add_option(
+            CreateCommandOption::new(CommandOptionType::Integer, "minutes", "How long to mute the stream (it ends by itself)")
+                .min_int_value(1)
+                .max_int_value(u64::from(MAX_MUTE_MINUTES)),
+        ),
     ]
 }
 
@@ -555,10 +565,20 @@ impl Handler {
         let typed = cmd.data.autocomplete().map(|a| a.value.to_string()).unwrap_or_default();
         let found = if cmd.data.name == "unmute" {
             let mut muted = Recent::new(MAX_MUTED);
-            for m in self.shared.mutes.lock().unwrap().active(Instant::now()).iter().rev() {
+            let now = Instant::now();
+            let (list, stream) = {
+                let mutes = self.shared.mutes.lock().unwrap();
+                (mutes.active(now), mutes.stream_active(now))
+            };
+            for m in list.iter().rev() {
                 muted.note(m.talkgroup, &m.label);
             }
-            suggest_choices(&typed, &muted, SUGGESTIONS)
+            let mut found = suggest_choices(&typed, &muted, SUGGESTIONS - 1);
+            // Offered first, while nothing has been chosen yet and what is typed could still be the word for it.
+            if stream.is_some() && !typed.contains([',', ';']) && STREAM_WORD.starts_with(&typed.trim().to_lowercase()) {
+                found.insert(0, ("The whole stream".to_string(), STREAM_WORD.to_string()));
+            }
+            found
         } else {
             let recent = self.shared.recent.lock().unwrap();
             suggest_choices(&typed, &recent, SUGGESTIONS)
@@ -573,28 +593,37 @@ impl Handler {
     async fn command(&self, ctx: &Context, cmd: &CommandInteraction) {
         let who = cmd.member.as_ref().map_or_else(|| cmd.user.name.clone(), |m| m.display_name().to_string());
         let name = cmd.data.name.as_str();
-        let (is_hold, is_mute) = (["hold", "release", "held"].contains(&name), ["mute", "unmute", "muted"].contains(&name));
+        let (is_hold, is_mute) = (["hold", "release", "held"].contains(&name), ["mute", "unmute", "muted", "mutestream"].contains(&name));
         if (is_hold && !self.cfg.commands) || (is_mute && !self.cfg.mute_commands) {
             return reply(ctx, cmd, "That command is switched off in the plugin's settings.".into(), false).await;
         }
         if name == "muted" {
             let now = Instant::now();
-            let list = self.shared.mutes.lock().unwrap().active(now);
-            let text = if list.is_empty() {
+            let (list, stream) = {
+                let mutes = self.shared.mutes.lock().unwrap();
+                (mutes.active(now), mutes.stream_active(now))
+            };
+            let text = if list.is_empty() && stream.is_none() {
                 "Nothing is muted: every call plays.".to_string()
             } else {
-                let lines: Vec<String> = list
-                    .iter()
-                    .map(|m| {
-                        format!(
-                            "{}, asked by {}, until {}: {} skipped so far",
-                            m.name(true),
-                            m.by,
-                            clock(m.until.saturating_duration_since(now)),
-                            calls_phrase(m.skipped).to_lowercase()
-                        )
-                    })
-                    .collect();
+                let mut lines: Vec<String> = Vec::new();
+                if let Some(m) = &stream {
+                    lines.push(format!(
+                        "The whole stream, asked by {}, until {}: {} skipped so far",
+                        m.by,
+                        clock(m.until.saturating_duration_since(now)),
+                        calls_phrase(m.skipped).to_lowercase()
+                    ));
+                }
+                lines.extend(list.iter().map(|m| {
+                    format!(
+                        "{}, asked by {}, until {}: {} skipped so far",
+                        m.name(true),
+                        m.by,
+                        clock(m.until.saturating_duration_since(now)),
+                        calls_phrase(m.skipped).to_lowercase()
+                    )
+                }));
                 format!("Muted:\n{}", lines.join("\n"))
             };
             return reply(ctx, cmd, text, false).await;
@@ -629,6 +658,7 @@ impl Handler {
             "hold" => self.hold(ctx, cmd, who).await,
             "mute" => self.mute(ctx, cmd, who).await,
             "unmute" => self.unmute(ctx, cmd, who).await,
+            "mutestream" => self.mute_stream(ctx, cmd, who).await,
             "release" => {
                 let released = self.shared.hold.lock().unwrap().release(Instant::now());
                 let text = match released {
@@ -755,31 +785,86 @@ impl Handler {
         reply(ctx, cmd, text, true).await;
     }
 
+    /// Mutes the whole stream: every call is skipped, held or not, until the time is up.
+    async fn mute_stream(&self, ctx: &Context, cmd: &CommandInteraction, who: String) {
+        let minutes = cmd.data.options().into_iter().find_map(|o| match (o.name, o.value) {
+            ("minutes", ResolvedValue::Integer(m)) => Some(m),
+            _ => None,
+        });
+        let len = mute_length(minutes, self.cfg.mute_minutes);
+        let now = Instant::now();
+        let held = self.shared.hold.lock().unwrap().active(now).is_some();
+        self.shared.mutes.lock().unwrap().start_stream(&who, now, len);
+        (self.report)(Event::Info(format!("{who} muted the whole stream for {} min", len.as_secs() / 60)));
+        // When the time is up, say so in the voice channel's chat (if the bot may write there).
+        let (shared, report, http, channel) = (self.shared.clone(), self.report.clone(), ctx.http.clone(), ChannelId::new(self.cfg.channel));
+        tokio::spawn(async move {
+            tokio::time::sleep(len).await;
+            let ended = shared.mutes.lock().unwrap().expire_stream(Instant::now());
+            if let Some(m) = ended {
+                report(Event::Info(ended_stream_line(&m, "ran out")));
+                let _ = channel
+                    .say(
+                        &http,
+                        format!("The mute on the whole stream ran out. {} skipped while it lasted. Calls play again.", calls_phrase(m.skipped).to_lowercase()),
+                    )
+                    .await;
+            }
+        });
+        let mut text =
+            format!("{who} muted the whole stream for {} min. Every call is skipped until {}, or until someone uses /unmute.", len.as_secs() / 60, clock(len));
+        if held {
+            text.push_str(" A hold is in force, but the mute comes first: nothing plays, held or not, until the mute ends.");
+        }
+        reply(ctx, cmd, text, true).await;
+    }
+
     async fn unmute(&self, ctx: &Context, cmd: &CommandInteraction, who: String) {
         let typed = cmd.data.options().into_iter().find_map(|o| match (o.name, o.value) {
             ("talkgroup", ResolvedValue::String(s)) => Some(s.to_string()),
             _ => None,
         });
         let now = Instant::now();
-        let ended = if typed.as_deref().is_none_or(|t| t.trim().is_empty()) {
-            self.shared.mutes.lock().unwrap().clear(now)
-        } else {
-            let mut muted = Recent::new(MAX_MUTED);
-            for m in self.shared.mutes.lock().unwrap().active(now).iter().rev() {
-                muted.note(m.talkgroup, &m.label);
-            }
-            match parse_hold_targets(typed.as_deref().unwrap_or_default(), &muted) {
-                Ok(list) => self.shared.mutes.lock().unwrap().remove(&list, now),
-                Err(e) => return reply(ctx, cmd, format!("{e}."), false).await,
+        let typed = typed.unwrap_or_default();
+        // The lock is let go before anything is awaited.
+        let result: Result<(Vec<Mute>, Option<StreamMute>), String> = {
+            let mut mutes = self.shared.mutes.lock().unwrap();
+            if typed.trim().is_empty() {
+                // Nothing chosen: everything is unmuted, the whole stream too.
+                Ok((mutes.clear(now), mutes.clear_stream(now)))
+            } else {
+                let (stream_named, rest) = split_stream_word(&typed);
+                let mut muted = Recent::new(MAX_MUTED);
+                for m in mutes.active(now).iter().rev() {
+                    muted.note(m.talkgroup, &m.label);
+                }
+                let parsed = if rest.is_empty() { Ok(Vec::new()) } else { parse_hold_targets(&rest, &muted) };
+                parsed.map(|list| (mutes.remove(&list, now), if stream_named { mutes.clear_stream(now) } else { None }))
             }
         };
-        if ended.is_empty() {
+        let (ended, stream) = match result {
+            Ok(x) => x,
+            Err(e) => return reply(ctx, cmd, format!("{e}."), false).await,
+        };
+        if ended.is_empty() && stream.is_none() {
             return reply(ctx, cmd, "None of those were muted.".into(), false).await;
         }
-        (self.report)(Event::Info(ended_mute_line(&ended, &format!("ended by {who}"))));
-        let text = format!("{who} unmuted {}. {} skipped while they were muted. Their calls play again.", mute_names(&ended, true), mute_summary(&ended));
-        reply(ctx, cmd, text, true).await;
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(m) = &stream {
+            (self.report)(Event::Info(ended_stream_line(m, &format!("ended by {who}"))));
+            lines.push(format!("{who} unmuted the whole stream. {} skipped while it was muted. Calls play again.", calls_phrase(m.skipped)));
+        }
+        if !ended.is_empty() {
+            (self.report)(Event::Info(ended_mute_line(&ended, &format!("ended by {who}"))));
+            lines.push(format!("{who} unmuted {}. {} skipped while they were muted. Their calls play again.", mute_names(&ended, true), mute_summary(&ended)));
+        }
+        reply(ctx, cmd, lines.join("\n"), true).await;
     }
+}
+
+/// The log line for a whole-stream mute that ended: how it ended, and how many calls it skipped.
+fn ended_stream_line(m: &StreamMute, how: &str) -> String {
+    format!("mute on the whole stream {how}: {} skipped", calls_phrase(m.skipped).to_lowercase())
 }
 
 /// The log line for mutes that ended: what was muted, how it ended, and how many calls it skipped.
@@ -911,10 +996,10 @@ mod tests {
             }
         }
         assert_eq!(command_names(true, false), ["hold", "release", "held"]);
-        assert_eq!(command_names(false, true), ["mute", "unmute", "muted"]);
+        assert_eq!(command_names(false, true), ["mute", "unmute", "muted", "mutestream"]);
         assert!(command_names(false, false).is_empty());
         assert_eq!(serde_json::to_value(commands(true, false)).unwrap().as_array().unwrap().len(), 3);
-        assert_eq!(serde_json::to_value(commands(false, true)).unwrap().as_array().unwrap().len(), 3);
+        assert_eq!(serde_json::to_value(commands(false, true)).unwrap().as_array().unwrap().len(), 4);
         assert_eq!(slash_list(&command_names(true, false)), "/hold, /release and /held");
         assert_eq!(slash_list(&["hold"]), "/hold");
         let mute = &list[3];
@@ -927,6 +1012,15 @@ mod tests {
         assert_eq!(uo.len(), 1);
         assert_ne!(uo[0]["required"], true, "no talkgroup means all of them");
         assert_eq!(uo[0]["autocomplete"], true);
+        let stream = &list[6];
+        assert_eq!(stream["name"], "mutestream");
+        let so = stream["options"].as_array().unwrap();
+        assert_eq!(so.len(), 1);
+        assert_eq!(
+            (so[0]["name"].as_str(), so[0]["type"].as_u64(), so[0]["max_value"].as_u64()),
+            (Some("minutes"), Some(4), Some(u64::from(MAX_MUTE_MINUTES)))
+        );
+        assert_ne!(so[0]["required"], true, "the setting's length is used when nobody says");
         let hold = &list[0];
         let options = hold["options"].as_array().unwrap();
         assert_eq!(options.len(), 2);
